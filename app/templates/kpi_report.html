@@ -37,7 +37,9 @@
 <!-- KPI Target vs Actual Table -->
 <div class="card">
     <div class="card-header d-flex align-items-center justify-content-between">
-        <span>KPI Performance — {{ year }} Q{{ quarter }}</span>
+        <span>KPI Performance — {{ year }} Q{{ quarter }}
+            <small class="text-muted d-block" style="font-size:.75rem;">COA/ROA counts, turnaround and out-of-spec figures are based on the date samples were certified, matching the lab reports.</small>
+        </span>
         {% if current_user.has_any_role(Role.HOD, Role.ADMIN) %}
         <a href="{{ url_for('main.kpi_targets', year=year, quarter=quarter) }}"
            class="btn btn-sm btn-outline-secondary">

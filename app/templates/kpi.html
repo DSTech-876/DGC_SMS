@@ -62,7 +62,7 @@
                     {% set cols = [
                         ('quarter', 'Quarter'),
                         ('total', 'Total Registered'),
-                        ('certified', 'Certified'),
+                        ('certified', 'Certified in Quarter'),
                         ('in_progress', 'In Progress'),
                         ('rejected', 'Rejected'),
                         ('avg_tat', 'Avg. Turnaround (days)'),
@@ -92,11 +92,10 @@
                     </td>
                     <td>{{ q.total }}</td>
                     <td>
-                        {% if q.total > 0 %}
+                        {% if q.certified > 0 %}
                         <span class="text-success fw-semibold">{{ q.certified }}</span>
-                        <small class="text-muted">({{ ((q.certified / q.total) * 100)|round(1) }}%)</small>
                         {% else %}
-                        <span class="text-muted">—</span>
+                        <span class="text-muted">0</span>
                         {% endif %}
                     </td>
                     <td>{{ q.in_progress }}</td>
