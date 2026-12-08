@@ -340,6 +340,108 @@ def test_kpi_dashboard_certified_uses_certification_quarter(app, client):
         assert by_q[2]['certified'] == 1
 
 
+def test_kpi_monthly_certified_uses_certification_month(app, client):
+    """A sample registered in June but certified in July must appear as
+    certified in July on /kpi/monthly, agreeing with the quarterly pages."""
+    with app.app_context():
+        admin = _create_user(Role.ADMIN, username='admin')
+        db.session.add_all([
+            Sample(
+                lab_number='PH-XM-001', sample_name='Cross Month',
+                sample_type=Branch.PHARMACEUTICAL,
+                date_received=date(2026, 6, 20),
+                date_registered=datetime(2026, 6, 20),
+                certified_at=datetime(2026, 7, 10),
+                uploaded_by=admin.id, status=SampleStatus.CERTIFIED,
+            ),
+            # Different lab – must not leak into the pharmaceutical view
+            Sample(
+                lab_number='TX-XM-001', sample_name='Tox',
+                sample_type=Branch.TOXICOLOGY,
+                date_received=date(2026, 7, 1),
+                date_registered=datetime(2026, 7, 1),
+                certified_at=datetime(2026, 7, 12),
+                uploaded_by=admin.id, status=SampleStatus.CERTIFIED,
+            ),
+        ])
+        db.session.commit()
+    _login(client, 'admin')
+    ctx = _render_context(app, client, '/kpi/monthly?lab=pharmaceutical&year=2026')
+    by_m = {m['month']: m for m in ctx['months_data']}
+    assert by_m[6]['total'] == 1
+    assert by_m[6]['certified'] == 0
+    assert by_m[7]['total'] == 0
+    assert by_m[7]['certified'] == 1
+    assert sum(m['certified'] for m in ctx['months_data']) == 1
+
+
+def test_out_of_spec_counts_only_certified_samples_everywhere(app, client):
+    """An OOS sample still awaiting review must count as 0 in the lab
+    reports, the KPI Report and the GC dashboard alike; an OOS sample
+    certified in the quarter counts as 1 in all of them."""
+    from app.main.routes import _auto_actuals
+    with app.app_context():
+        admin = _create_user(Role.ADMIN, username='admin')
+        chemist = _create_user(Role.CHEMIST, Branch.PHARMACEUTICAL,
+                               username='chem')
+        pending = Sample(
+            lab_number='PH-OOS-P', sample_name='Pending OOS',
+            sample_type=Branch.PHARMACEUTICAL,
+            date_received=date(2026, 7, 1), date_registered=datetime(2026, 7, 1),
+            uploaded_by=admin.id, status=SampleStatus.UNDER_TECHNICAL_REVIEW,
+        )
+        done = Sample(
+            lab_number='PH-OOS-C', sample_name='Certified OOS',
+            sample_type=Branch.PHARMACEUTICAL,
+            date_received=date(2026, 7, 1), date_registered=datetime(2026, 7, 1),
+            certified_at=datetime(2026, 7, 20),
+            uploaded_by=admin.id, status=SampleStatus.CERTIFIED,
+        )
+        db.session.add_all([pending, done])
+        db.session.flush()
+        db.session.add_all([
+            SampleAssignment(sample_id=pending.id, chemist_id=chemist.id,
+                             assigned_by=admin.id, test_name='Assay', out_of_spec=True),
+            SampleAssignment(sample_id=done.id, chemist_id=chemist.id,
+                             assigned_by=admin.id, test_name='Assay', out_of_spec=True),
+        ])
+        db.session.commit()
+        assert _auto_actuals(2026, 2)['out_of_spec_pharma'] == 1
+
+    _login(client, 'admin')
+    for url in ('/reports/pharma?year=2026&quarter=2',
+                '/reports/all-branches?year=2026&quarter=2'):
+        ctx = _render_context(app, client, url)
+        # The pending sample is carried forward into the list...
+        assert ctx['total'] == 2
+        # ...but only the certified sample counts as out of spec.
+        assert ctx['out_of_spec_count'] == 1
+
+
+def test_government_chemist_target_pct_not_capped(app, client):
+    """Exceeding the target shows the real percentage; only the bar is capped."""
+    from app.models import jamaica_now, fiscal_year_for_date, fiscal_quarter_for_date
+    now = jamaica_now().replace(tzinfo=None)
+    with app.app_context():
+        hod = _create_user(Role.HOD, username='gc')
+        fy, q = fiscal_year_for_date(now), fiscal_quarter_for_date(now)
+        db.session.add(KpiTarget(year=fy, quarter=q, kpi_key='pharma_coas',
+                                 target_value=2))
+        for i in range(3):
+            db.session.add(Sample(
+                lab_number=f'GC-PCT-{i}', sample_name='P',
+                sample_type=Branch.PHARMACEUTICAL, date_received=now.date(),
+                date_registered=now, certified_at=now,
+                uploaded_by=hod.id, status=SampleStatus.CERTIFIED,
+            ))
+        db.session.commit()
+    _login(client, 'gc')
+    ctx = _render_context(app, client, '/dashboard')
+    pharma = {lab['key']: lab for lab in ctx['gc_overview']['labs']}['pharma']
+    assert pharma['target_pct'] == 150
+    assert pharma['target_bar_pct'] == 100
+
+
 def test_government_chemist_dashboard_overview(app, client):
     """HOD dashboard shows all-lab figures whose certified counts equal the
     KPI Report actuals for the current quarter."""

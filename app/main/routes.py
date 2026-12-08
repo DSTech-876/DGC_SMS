@@ -392,7 +392,9 @@ def _government_chemist_overview():
             'certified_qtr': certified,
             'certified_fytd': certified_fytd[key],
             'target': target,
-            'target_pct': (
+            'target_pct': round(certified / target * 100) if target else None,
+            # Capped copy for the progress-bar width only
+            'target_bar_pct': (
                 min(100, round(certified / target * 100)) if target else None
             ),
             'avg_tat': _avg_tat_working_days(certified_by_lab[key]),
@@ -1288,6 +1290,20 @@ def _out_of_spec_count_for_samples(sample_ids):
     ).count()
 
 
+def _certified_out_of_spec_count(samples):
+    """Out-of-spec count restricted to Certified/Completed samples.
+
+    Report sample lists carry uncertified work forward across periods, so
+    counting OOS over the whole list would include samples still under
+    review. Restricting to certified samples keeps the lab reports equal to
+    the KPI Report (``_auto_actuals``) and Government Chemist dashboard,
+    which only count samples certified in the period.
+    """
+    return _out_of_spec_count_for_samples(
+        [s.id for s in samples if s.status in _CERTIFIED_STATUSES]
+    )
+
+
 def _resubmission_counts_for_samples(sample_ids, review_types=None):
     """Return a dict of {sample_id: resubmission_count} for the given samples.
 
@@ -1696,9 +1712,9 @@ def pharma_report():
     tat_days = [v for v in sample_tat.values() if v is not None]
     avg_tat = round(sum(tat_days) / len(tat_days), 1) if tat_days else None
 
-    # Out-of-spec count
+    # Out-of-spec count (certified samples only, matching the KPI Report)
     sample_ids = [s.id for s in samples]
-    out_of_spec_count = _out_of_spec_count_for_samples(sample_ids)
+    out_of_spec_count = _certified_out_of_spec_count(samples)
 
     # Resubmission counts per sample
     sample_resubmissions = _resubmission_counts_for_samples(sample_ids)
@@ -1920,9 +1936,9 @@ def milk_report():
     tat_days = [v for v in sample_tat.values() if v is not None]
     avg_tat = round(sum(tat_days) / len(tat_days), 1) if tat_days else None
 
-    # Out-of-spec count
+    # Out-of-spec count (certified samples only, matching the KPI Report)
     sample_ids = [s.id for s in samples]
-    out_of_spec_count = _out_of_spec_count_for_samples(sample_ids)
+    out_of_spec_count = _certified_out_of_spec_count(samples)
 
     # Resubmission counts per sample
     sample_resubmissions = _resubmission_counts_for_samples(sample_ids)
@@ -2122,9 +2138,9 @@ def toxicology_report():
     tat_days = [v for v in sample_tat.values() if v is not None]
     avg_tat = round(sum(tat_days) / len(tat_days), 1) if tat_days else None
 
-    # Out-of-spec count
+    # Out-of-spec count (certified samples only, matching the KPI Report)
     sample_ids = [s.id for s in samples]
-    out_of_spec_count = _out_of_spec_count_for_samples(sample_ids)
+    out_of_spec_count = _certified_out_of_spec_count(samples)
 
     # Resubmission counts per sample
     sample_resubmissions = _resubmission_counts_for_samples(sample_ids)
@@ -2320,9 +2336,9 @@ def alcohol_report():
     tat_days = [v for v in sample_tat.values() if v is not None]
     avg_tat = round(sum(tat_days) / len(tat_days), 1) if tat_days else None
 
-    # Out-of-spec count
+    # Out-of-spec count (certified samples only, matching the KPI Report)
     sample_ids = [s.id for s in samples]
-    out_of_spec_count = _out_of_spec_count_for_samples(sample_ids)
+    out_of_spec_count = _certified_out_of_spec_count(samples)
 
     # Resubmission counts per sample
     sample_resubmissions = _resubmission_counts_for_samples(sample_ids)
@@ -2601,7 +2617,7 @@ def all_branches_report():
     avg_tat = round(sum(tat_days) / len(tat_days), 1) if tat_days else None
 
     sample_ids = [s.id for s in samples]
-    out_of_spec_count = _out_of_spec_count_for_samples(sample_ids)
+    out_of_spec_count = _certified_out_of_spec_count(samples)
     sample_resubmissions = _resubmission_counts_for_samples(sample_ids)
 
     # Per-branch breakdown counts
@@ -6043,8 +6059,11 @@ def kpi_monthly():
             db.extract('month', Sample.date_registered) == cal_month,
         )
         total = base.count()
-        certified = base.filter(
-            Sample.status.in_([SampleStatus.CERTIFIED, SampleStatus.COMPLETED])
+        # Certified counts follow certified_at (same rule as the quarterly
+        # KPI pages and lab reports), not the registration month.
+        certified = Sample.query.filter(
+            Sample.sample_type.in_(lab_branches),
+            _certified_in_period(year, month=cal_month),
         ).count()
         sample_ids = [s.id for s in base.all()]
         tests_performed = SampleAssignment.query.filter(
