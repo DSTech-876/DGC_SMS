@@ -59,6 +59,23 @@ def _register_pharma_sample(
         return s.id
 
 
+def _render_context(app, client, url):
+    """GET *url* and return the context of the page template rendered."""
+    from flask import template_rendered
+    captured = []
+
+    def _record(sender, template, context, **extra):
+        captured.append(context)
+
+    template_rendered.connect(_record, app)
+    try:
+        resp = client.get(url)
+    finally:
+        template_rendered.disconnect(_record, app)
+    assert resp.status_code == 200
+    return captured[0]
+
+
 # ---------------------------------------------------------------------------
 # KPI Report page
 # ---------------------------------------------------------------------------
@@ -226,7 +243,7 @@ def test_kpi_auto_actuals_tat_uses_full_sample_date_range(app):
         db.session.add(holiday)
         db.session.commit()
 
-        actuals = _auto_actuals(2026, 1)
+        actuals = _auto_actuals(2026, 2)
         assert actuals['avg_days_pharma_coa'] == 2.0
 
 
@@ -257,10 +274,120 @@ def test_kpi_auto_actuals_only_prefetches_tat_date_range(app, monkeypatch):
 
         monkeypatch.setattr(routes, 'fetch_non_working_days', fake_fetch_non_working_days)
 
-        actuals = routes._auto_actuals(2026, 1)
+        actuals = routes._auto_actuals(2026, 2)
 
         assert actuals['avg_days_pharma_coa'] == 3.0
         assert calls == [(date(2026, 6, 30), date(2026, 7, 3))]
+
+
+def test_kpi_certified_counts_match_reports_across_quarters(app, client):
+    """A sample registered in one quarter but certified in the next must be
+    counted in the certification quarter by the KPI Report, KPI dashboard and
+    the branch / all-branches reports alike."""
+    from app.main.routes import _auto_actuals
+    with app.app_context():
+        admin = _create_user(Role.ADMIN, username='admin')
+        db.session.add_all([
+            Sample(
+                lab_number='PH-XQ-001', sample_name='Cross Quarter',
+                sample_type=Branch.PHARMACEUTICAL,
+                date_received=date(2026, 6, 20),
+                date_registered=datetime(2026, 6, 20),
+                certified_at=datetime(2026, 7, 10),
+                uploaded_by=admin.id, status=SampleStatus.CERTIFIED,
+            ),
+            Sample(
+                lab_number='PH-XQ-002', sample_name='Same Quarter',
+                sample_type=Branch.PHARMACEUTICAL_NR,
+                date_received=date(2026, 7, 2),
+                date_registered=datetime(2026, 7, 2),
+                certified_at=datetime(2026, 7, 20),
+                uploaded_by=admin.id, status=SampleStatus.COMPLETED,
+            ),
+        ])
+        db.session.commit()
+
+        assert _auto_actuals(2026, 1)['pharma_coas'] == 0
+        assert _auto_actuals(2026, 2)['pharma_coas'] == 2
+
+    _login(client, 'admin')
+    for url in ('/reports/pharma?year=2026&quarter=2',
+                '/reports/all-branches?year=2026&quarter=2'):
+        ctx = _render_context(app, client, url)
+        assert ctx['certified'] == 2
+    ctx = _render_context(app, client, '/reports/pharma?year=2026&quarter=1')
+    assert ctx['certified'] == 0
+
+
+def test_kpi_dashboard_certified_uses_certification_quarter(app, client):
+    with app.app_context():
+        admin = _create_user(Role.ADMIN, username='admin')
+        db.session.add(Sample(
+            lab_number='TX-XQ-001', sample_name='Tox Cross Quarter',
+            sample_type=Branch.TOXICOLOGY,
+            date_received=date(2026, 6, 20),
+            date_registered=datetime(2026, 6, 20),
+            certified_at=datetime(2026, 7, 10),
+            uploaded_by=admin.id, status=SampleStatus.CERTIFIED,
+        ))
+        db.session.commit()
+    _login(client, 'admin')
+    for url in ('/kpi?year=2026', '/kpi/toxicology?year=2026'):
+        ctx = _render_context(app, client, url)
+        by_q = {q['quarter']: q for q in ctx['quarters_data']}
+        assert by_q[1]['total'] == 1
+        assert by_q[1]['certified'] == 0
+        assert by_q[2]['certified'] == 1
+
+
+def test_government_chemist_dashboard_overview(app, client):
+    """HOD dashboard shows all-lab figures whose certified counts equal the
+    KPI Report actuals for the current quarter."""
+    from app.main.routes import _auto_actuals
+    from app.models import jamaica_now, fiscal_year_for_date, fiscal_quarter_for_date
+    now = jamaica_now().replace(tzinfo=None)
+    with app.app_context():
+        hod = _create_user(Role.HOD, username='gc')
+        db.session.add_all([
+            Sample(lab_number='GC-PH-1', sample_name='P1',
+                   sample_type=Branch.PHARMACEUTICAL, date_received=now.date(),
+                   date_registered=now, certified_at=now,
+                   uploaded_by=hod.id, status=SampleStatus.CERTIFIED),
+            Sample(lab_number='GC-MK-1', sample_name='M1',
+                   sample_type=Branch.FOOD_MILK, date_received=now.date(),
+                   date_registered=now, uploaded_by=hod.id,
+                   status=SampleStatus.HOD_REVIEW),
+            Sample(lab_number='GC-TX-1', sample_name='T1',
+                   sample_type=Branch.TOXICOLOGY, date_received=now.date(),
+                   date_registered=now, uploaded_by=hod.id,
+                   expected_report_date=date(2000, 1, 1),
+                   status=SampleStatus.IN_PROGRESS),
+        ])
+        db.session.commit()
+        auto = _auto_actuals(fiscal_year_for_date(now),
+                             fiscal_quarter_for_date(now))
+
+    _login(client, 'gc')
+    ctx = _render_context(app, client, '/dashboard')
+    gc = ctx['gc_overview']
+    labs = {lab['key']: lab for lab in gc['labs']}
+    assert labs['pharma']['certified_qtr'] == auto['pharma_coas'] == 1
+    assert labs['milk']['awaiting_signature'] == 1
+    assert labs['toxicology']['in_analysis'] == 1
+    assert labs['toxicology']['overdue'] == 1
+    assert gc['totals']['open_total'] == 2
+    assert [i['sample'].lab_number for i in gc['awaiting_signature']] == ['GC-MK-1']
+    resp = client.get('/dashboard')
+    assert b'All Labs at a Glance' in resp.data
+    assert b'Awaiting Your Signature' in resp.data
+
+
+def test_government_chemist_overview_hidden_for_senior_chemist(app, client):
+    _setup_senior(app)
+    _login(client, 'senior')
+    resp = client.get('/dashboard')
+    assert resp.status_code == 200
+    assert b'All Labs at a Glance' not in resp.data
 
 
 # ---------------------------------------------------------------------------

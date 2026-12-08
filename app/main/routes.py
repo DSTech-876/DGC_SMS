@@ -177,6 +177,34 @@ def _fiscal_year_filter(query, date_column, year, quarter=None):
 _CERTIFIED_STATUSES = (SampleStatus.CERTIFIED, SampleStatus.COMPLETED)
 
 
+def _certified_in_period(year, quarter=None, month=0):
+    """SQL condition: sample is Certified/Completed with *certified_at* in the
+    given fiscal year / quarter / month.
+
+    This is the single definition of "certified in a period" shared by the
+    branch reports, KPI dashboards, the KPI Report and the Government Chemist
+    dashboard so that every page reports the same certified counts.
+    """
+    from sqlalchemy import and_
+
+    if month and 1 <= month <= 12:
+        start, end = fiscal_year_date_range(year, None)
+    elif quarter in (1, 2, 3, 4):
+        start, end = fiscal_year_date_range(year, quarter)
+    else:
+        start, end = fiscal_year_date_range(year, None)
+
+    conditions = [
+        Sample.status.in_(_CERTIFIED_STATUSES),
+        Sample.certified_at.isnot(None),
+        Sample.certified_at >= start,
+        Sample.certified_at <= end,
+    ]
+    if month and 1 <= month <= 12:
+        conditions.append(sa_extract('month', Sample.certified_at) == month)
+    return and_(*conditions)
+
+
 def _apply_certified_quarter_filter(q, year, quarter, month=0):
     """Filter a sample query by certification date while carrying forward uncertified samples.
 
@@ -184,30 +212,26 @@ def _apply_certified_quarter_filter(q, year, quarter, month=0):
     All other statuses (in-progress, under review, etc.) are always included so
     that pending work is carried forward across periods.
     """
-    from sqlalchemy import or_, and_, extract as sa_extract
-
-    # Determine the fiscal period boundaries
-    if month and 1 <= month <= 12:
-        fy_start, fy_end = fiscal_year_date_range(year, None)
-    elif quarter in (1, 2, 3, 4):
-        fy_start, fy_end = fiscal_year_date_range(year, quarter)
-    else:
-        fy_start, fy_end = fiscal_year_date_range(year, None)
-
-    # Build the certified-within-period condition
-    cert_conditions = [
-        Sample.status.in_(_CERTIFIED_STATUSES),
-        Sample.certified_at.isnot(None),
-        Sample.certified_at >= fy_start,
-        Sample.certified_at <= fy_end,
-    ]
-    if month and 1 <= month <= 12:
-        cert_conditions.append(sa_extract('month', Sample.certified_at) == month)
+    from sqlalchemy import or_
 
     return q.filter(or_(
-        and_(*cert_conditions),
+        _certified_in_period(year, quarter, month),
         Sample.status.notin_(_CERTIFIED_STATUSES),
     ))
+
+
+def _avg_tat_working_days(samples):
+    """Average working-day TAT (date_registered → certified_at) for *samples*."""
+    samples = [s for s in samples if s.certified_at and s.date_registered]
+    if not samples:
+        return None
+    non_working = _prefetch_tat_non_working_days(samples)
+    days = [
+        calculate_working_days(s.date_registered, s.certified_at, non_working)
+        for s in samples
+    ]
+    days = [d for d in days if d is not None]
+    return round(sum(days) / len(days), 1) if days else None
 
 
 def _maybe_send_report_reminders():
@@ -232,6 +256,216 @@ def index():
     if current_user.is_authenticated:
         return redirect(url_for('main.dashboard'))
     return redirect(url_for('auth.login'))
+
+
+# Lab groupings used by the Government Chemist overview. These mirror the
+# KPI Report groupings (pharmaceutical COAs include Not Registered Pharm).
+GC_LABS = [
+    {'key': 'pharma', 'name': 'Pharmaceutical', 'icon': 'bi-capsule',
+     'branches': (Branch.PHARMACEUTICAL, Branch.PHARMACEUTICAL_NR),
+     'count_kpi': 'pharma_coas', 'tat_kpi': 'avg_days_pharma_coa',
+     'report': 'main.pharma_report', 'doc': 'COA'},
+    {'key': 'toxicology', 'name': 'Toxicology', 'icon': 'bi-droplet-half',
+     'branches': (Branch.TOXICOLOGY,),
+     'count_kpi': 'toxicology_roas', 'tat_kpi': 'avg_days_toxicology_roa',
+     'report': 'main.toxicology_report', 'doc': 'ROA'},
+    {'key': 'milk', 'name': 'Food (Milk)', 'icon': 'bi-cup-straw',
+     'branches': (Branch.FOOD_MILK,),
+     'count_kpi': 'milk_coas', 'tat_kpi': 'avg_days_milk_coa',
+     'report': 'main.milk_report', 'doc': 'COA'},
+    {'key': 'alcohol', 'name': 'Food (Alcohol)', 'icon': 'bi-cup',
+     'branches': (Branch.FOOD_ALCOHOL,),
+     'count_kpi': 'alcohol_coas', 'tat_kpi': 'avg_days_alcohol_coa',
+     'report': 'main.alcohol_report', 'doc': 'COA'},
+]
+
+_GC_STAGE_STATUSES = {
+    'awaiting_assignment': (SampleStatus.REGISTERED,),
+    'in_analysis': (
+        SampleStatus.ASSIGNED, SampleStatus.IN_PROGRESS, SampleStatus.RETURNED,
+    ),
+    'in_review': (
+        SampleStatus.REPORT_SUBMITTED, SampleStatus.UNDER_PRELIMINARY_REVIEW,
+        SampleStatus.UNDER_TECHNICAL_REVIEW, SampleStatus.ACCEPTED,
+        SampleStatus.DEPUTY_REVIEW, SampleStatus.DEPUTY_RETURNED,
+        SampleStatus.CERTIFICATE_PREPARATION, SampleStatus.HOD_RETURNED,
+    ),
+    'awaiting_signature': (SampleStatus.HOD_REVIEW,),
+}
+
+_GC_TERMINAL_STATUSES = (
+    SampleStatus.CERTIFIED, SampleStatus.COMPLETED, SampleStatus.REJECTED,
+)
+
+
+def _government_chemist_overview():
+    """Build the all-labs, at-a-glance overview for the Government Chemist.
+
+    Certified counts use ``_certified_in_period`` so they always equal the
+    KPI Report actuals and the lab reports for the same quarter.
+    """
+    from sqlalchemy import exists as sa_exists
+
+    now = jamaica_now()
+    today = now.date()
+    fy = fiscal_year_for_date(today)
+    quarter = fiscal_quarter_for_date(today)
+    q_start, q_end = fiscal_year_date_range(fy, quarter)
+
+    branch_to_lab = {b: lab['key'] for lab in GC_LABS for b in lab['branches']}
+
+    def _zero():
+        return {lab['key']: 0 for lab in GC_LABS}
+
+    # Current pipeline, by lab and stage
+    stages = {stage: _zero() for stage in _GC_STAGE_STATUSES}
+    status_to_stage = {
+        st: stage for stage, sts in _GC_STAGE_STATUSES.items() for st in sts
+    }
+    rows = db.session.query(
+        Sample.sample_type, Sample.status, func.count(Sample.id),
+    ).filter(
+        Sample.status.notin_(_GC_TERMINAL_STATUSES),
+    ).group_by(Sample.sample_type, Sample.status).all()
+    for btype, status, cnt in rows:
+        lab = branch_to_lab.get(btype)
+        stage = status_to_stage.get(status)
+        if lab and stage:
+            stages[stage][lab] += cnt
+
+    def _grouped_count(*conditions):
+        result = _zero()
+        for btype, cnt in db.session.query(
+            Sample.sample_type, func.count(Sample.id),
+        ).filter(*conditions).group_by(Sample.sample_type).all():
+            lab = branch_to_lab.get(btype)
+            if lab:
+                result[lab] += cnt
+        return result
+
+    received_qtr = _grouped_count(
+        Sample.date_registered >= q_start, Sample.date_registered <= q_end,
+    )
+    certified_fytd = _grouped_count(_certified_in_period(fy, None))
+    overdue = _grouped_count(
+        Sample.expected_report_date.isnot(None),
+        Sample.expected_report_date < today,
+        Sample.status.notin_(_GC_TERMINAL_STATUSES),
+    )
+    oos_qtr = _grouped_count(
+        _certified_in_period(fy, quarter),
+        sa_exists().where(
+            SampleAssignment.sample_id == Sample.id,
+            SampleAssignment.out_of_spec.is_(True),
+        ),
+    )
+
+    certified_samples = Sample.query.filter(
+        _certified_in_period(fy, quarter)
+    ).all()
+    certified_by_lab = {lab['key']: [] for lab in GC_LABS}
+    for s in certified_samples:
+        lab = branch_to_lab.get(s.sample_type)
+        if lab:
+            certified_by_lab[lab].append(s)
+
+    targets = {
+        t.kpi_key: t.target_value
+        for t in KpiTarget.query.filter_by(year=fy, quarter=quarter).all()
+    }
+
+    labs = []
+    for lab in GC_LABS:
+        key = lab['key']
+        certified = len(certified_by_lab[key])
+        target = targets.get(lab['count_kpi'])
+        open_total = sum(stages[stage][key] for stage in _GC_STAGE_STATUSES)
+        labs.append({
+            **lab,
+            'branch_names': [b.name for b in lab['branches']],
+            'received_qtr': received_qtr[key],
+            'awaiting_assignment': stages['awaiting_assignment'][key],
+            'in_analysis': stages['in_analysis'][key],
+            'in_review': stages['in_review'][key],
+            'awaiting_signature': stages['awaiting_signature'][key],
+            'open_total': open_total,
+            'certified_qtr': certified,
+            'certified_fytd': certified_fytd[key],
+            'target': target,
+            'target_pct': (
+                min(100, round(certified / target * 100)) if target else None
+            ),
+            'avg_tat': _avg_tat_working_days(certified_by_lab[key]),
+            'tat_target': targets.get(lab['tat_kpi']),
+            'overdue': overdue[key],
+            'oos_qtr': oos_qtr[key],
+        })
+
+    total_keys = (
+        'received_qtr', 'awaiting_assignment', 'in_analysis', 'in_review',
+        'awaiting_signature', 'open_total', 'certified_qtr', 'certified_fytd',
+        'overdue', 'oos_qtr',
+    )
+    totals = {k: sum(lab[k] for lab in labs) for k in total_keys}
+    totals['avg_tat'] = _avg_tat_working_days(certified_samples)
+    lab_targets = [lab['target'] for lab in labs if lab['target']]
+    totals['target'] = sum(lab_targets) if lab_targets else None
+
+    # Monthly certified trend for the fiscal year to date (all labs)
+    fy_start, _fy_end = fiscal_year_date_range(fy, None)
+    month_counts = {}
+    for cert_at, in db.session.query(Sample.certified_at).filter(
+        _certified_in_period(fy, None)
+    ).all():
+        month_counts[(cert_at.year, cert_at.month)] = (
+            month_counts.get((cert_at.year, cert_at.month), 0) + 1
+        )
+    trend = []
+    y, m = fy_start.year, fy_start.month
+    while (y, m) <= (today.year, today.month):
+        trend.append({
+            'label': date(y, m, 1).strftime('%b'),
+            'count': month_counts.get((y, m), 0),
+        })
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    trend_max = max((t['count'] for t in trend), default=0)
+
+    awaiting_signature = Sample.query.filter(
+        Sample.status == SampleStatus.HOD_REVIEW,
+    ).order_by(Sample.date_registered.asc()).limit(10).all()
+
+    overdue_samples = Sample.query.filter(
+        Sample.expected_report_date.isnot(None),
+        Sample.expected_report_date < today,
+        Sample.status.notin_(_GC_TERMINAL_STATUSES),
+    ).order_by(Sample.expected_report_date.asc()).limit(10).all()
+
+    def _days_since(dt):
+        if not dt:
+            return None
+        d = dt.date() if isinstance(dt, datetime) else dt
+        return (today - d).days
+
+    return {
+        'fiscal_year': fy,
+        'quarter': quarter,
+        'quarter_label': {1: 'Q1 (Apr–Jun)', 2: 'Q2 (Jul–Sep)',
+                          3: 'Q3 (Oct–Dec)', 4: 'Q4 (Jan–Mar)'}[quarter],
+        'labs': labs,
+        'totals': totals,
+        'trend': trend,
+        'trend_max': trend_max,
+        'awaiting_signature': [
+            {'sample': s, 'days_open': _days_since(s.date_registered)}
+            for s in awaiting_signature
+        ],
+        'overdue_samples': [
+            {'sample': s, 'days_overdue': (today - s.expected_report_date).days}
+            for s in overdue_samples
+        ],
+    }
 
 
 @main_bp.route('/dashboard')
@@ -423,11 +657,18 @@ def dashboard():
             'status_color': status_colors.get(s.status.value, 'secondary'),
         })
 
+    # Government Chemist (HOD) gets an all-labs, at-a-glance overview
+    gc_overview = (
+        _government_chemist_overview()
+        if current_user.has_role(Role.HOD) else None
+    )
+
     return render_template(
         'dashboard.html', stats=stats, notifications=notifications,
         upcoming_deadlines=upcoming_deadlines,
         unassigned_pharma_samples=unassigned_pharma_samples,
         today=today,
+        gc_overview=gc_overview,
     )
 
 
@@ -886,9 +1127,12 @@ def kpi():
             Sample.date_registered <= end,
         )
         total = base_q.count()
-        certified = base_q.filter(
-            Sample.status.in_([SampleStatus.CERTIFIED, SampleStatus.COMPLETED])
-        ).count()
+        # Certified counts and TAT are by certification date so they match
+        # the KPI Report and the branch reports.
+        certified_samples = Sample.query.filter(
+            _certified_in_period(year, q)
+        ).all()
+        certified = len(certified_samples)
         in_progress = base_q.filter(
             Sample.status.notin_([
                 SampleStatus.CERTIFIED, SampleStatus.COMPLETED,
@@ -899,38 +1143,7 @@ def kpi():
             Sample.status == SampleStatus.REJECTED
         ).count()
 
-        # Turnaround: average working days from date_registered to certified_at
-        avg_tat = None
-        certified_samples = base_q.filter(
-            Sample.status.in_([SampleStatus.CERTIFIED, SampleStatus.COMPLETED]),
-            Sample.certified_at.isnot(None),
-        ).all()
-        if certified_samples:
-            tat_ranges = [
-                (
-                    s.date_registered.date()
-                    if isinstance(s.date_registered, datetime)
-                    else s.date_registered,
-                    s.certified_at.date()
-                    if isinstance(s.certified_at, datetime)
-                    else s.certified_at,
-                )
-                for s in certified_samples
-                if s.certified_at and s.date_registered
-            ]
-            non_working = (
-                fetch_non_working_days(
-                    min(r[0] for r in tat_ranges),
-                    max(r[1] for r in tat_ranges),
-                )
-                if tat_ranges else set()
-            )
-            days_list = []
-            for s in certified_samples:
-                if s.certified_at and s.date_registered:
-                    delta_days = calculate_working_days(s.date_registered, s.certified_at, non_working)
-                    days_list.append(delta_days) if delta_days is not None else None
-            avg_tat = round(sum(days_list) / len(days_list), 1) if days_list else None
+        avg_tat = _avg_tat_working_days(certified_samples)
 
         # By branch
         by_branch = {}
@@ -972,46 +1185,45 @@ def kpi():
 
 def _auto_actuals(year, quarter):
     """Return a dict of auto-computed KPI actual values for *year* / *quarter*.
-    Uses fiscal year quarters (Q1=Apr-Jun, Q2=Jul-Sep, Q3=Oct-Dec, Q4=Jan-Mar)."""
+    Uses fiscal year quarters (Q1=Apr-Jun, Q2=Jul-Sep, Q3=Oct-Dec, Q4=Jan-Mar).
+
+    COA/ROA counts, turnaround times and out-of-spec counts are based on the
+    samples *certified* in the quarter (by ``certified_at``), the same rule the
+    branch reports use, so the KPI Report and the reports always agree.
+    """
     start, end = fiscal_year_date_range(year, quarter)
 
+    def _branch(q, branch_filter):
+        if isinstance(branch_filter, (list, tuple)):
+            return q.filter(Sample.sample_type.in_(branch_filter))
+        return q.filter(Sample.sample_type == branch_filter)
+
     def _base(branch_filter):
-        q = Sample.query.filter(
+        """Samples registered in the quarter (used for test-volume counts)."""
+        return _branch(Sample.query.filter(
             Sample.date_registered >= start,
             Sample.date_registered <= end,
+        ), branch_filter)
+
+    def _certified(branch_filter):
+        return _branch(
+            Sample.query.filter(_certified_in_period(year, quarter)),
+            branch_filter,
         )
-        if isinstance(branch_filter, (list, tuple)):
-            q = q.filter(Sample.sample_type.in_(branch_filter))
-        else:
-            q = q.filter(Sample.sample_type == branch_filter)
-        return q
 
     def _count(branch_filter):
-        return _base(branch_filter).filter(
-            Sample.status.in_([SampleStatus.CERTIFIED, SampleStatus.COMPLETED])
-        ).count()
+        return _certified(branch_filter).count()
 
     def _avg_tat(branch_filter, alcohol_type_filter=None):
-        q = _base(branch_filter).filter(
-            Sample.status.in_([SampleStatus.CERTIFIED, SampleStatus.COMPLETED]),
-            Sample.certified_at.isnot(None),
-        )
+        q = _certified(branch_filter)
         if alcohol_type_filter is not None:
             q = q.filter(Sample.alcohol_type == alcohol_type_filter)
-        samples = q.all()
-        non_working = _prefetch_tat_non_working_days(samples)
-        days = [
-            calculate_working_days(s.date_registered, s.certified_at, non_working)
-            for s in samples
-            if s.certified_at and s.date_registered
-        ]
-        days = [d for d in days if d is not None]
-        return round(sum(days) / len(days), 1) if days else None
+        return _avg_tat_working_days(q.all())
 
     def _count_out_of_spec(branch_filter):
-        """Count samples that have at least one out-of-spec assignment."""
+        """Count certified samples that have at least one out-of-spec assignment."""
         from sqlalchemy import exists as sa_exists
-        q = _base(branch_filter).filter(
+        q = _certified(branch_filter).filter(
             sa_exists().where(
                 SampleAssignment.sample_id == Sample.id,
                 SampleAssignment.out_of_spec.is_(True),
@@ -1288,7 +1500,7 @@ def kpi_report_download():
         return redirect(url_for('main.dashboard'))
 
     year = request.args.get('year', type=int,
-                            default=jamaica_now().year)
+                            default=_current_fiscal_year())
     quarter = request.args.get('quarter', type=int, default=1)
     if quarter not in (1, 2, 3, 4):
         quarter = 1
@@ -2279,9 +2491,11 @@ def kpi_toxicology():
             Sample.date_registered <= end,
         )
         total = base_q.count()
-        certified = base_q.filter(
-            Sample.status.in_([SampleStatus.CERTIFIED, SampleStatus.COMPLETED])
-        ).count()
+        cert_samples = Sample.query.filter(
+            Sample.sample_type == Branch.TOXICOLOGY,
+            _certified_in_period(year, q_num),
+        ).all()
+        certified = len(cert_samples)
         in_progress = base_q.filter(
             Sample.status.notin_([
                 SampleStatus.CERTIFIED, SampleStatus.COMPLETED,
@@ -2292,21 +2506,7 @@ def kpi_toxicology():
             Sample.status == SampleStatus.REJECTED
         ).count()
 
-        cert_samples = base_q.filter(
-            Sample.status.in_([SampleStatus.CERTIFIED, SampleStatus.COMPLETED]),
-            Sample.certified_at.isnot(None),
-        ).all()
-        if cert_samples:
-            non_working = _prefetch_tat_non_working_days(cert_samples)
-            days_list = [
-                calculate_working_days(s.date_registered, s.certified_at, non_working)
-                for s in cert_samples
-                if s.certified_at and s.date_registered
-            ]
-            days_list = [d for d in days_list if d is not None]
-            avg_tat = round(sum(days_list) / len(days_list), 1) if days_list else None
-        else:
-            avg_tat = None
+        avg_tat = _avg_tat_working_days(cert_samples)
 
         quarters_data.append({
             'quarter': q_num,

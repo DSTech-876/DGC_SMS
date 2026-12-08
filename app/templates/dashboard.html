@@ -166,6 +166,54 @@
         </div>
     </div>
 
+    {% elif gc_overview %}
+    {% set gt = gc_overview.totals %}
+    <div class="col-sm-6 col-xl-3">
+        <a href="{{ url_for('samples.sample_list', status='HOD_REVIEW') }}" class="text-decoration-none">
+        <div class="card stat-card stat-purple h-100 stat-card-link">
+            <div class="card-body">
+                <div class="stat-label">Awaiting Your Signature</div>
+                <div class="d-flex align-items-center gap-2">
+                    <div class="stat-value" data-count="{{ gt.awaiting_signature }}">{{ gt.awaiting_signature }}</div>
+                    {% if gt.awaiting_signature > 0 %}
+                    <span class="badge stat-needs-review-badge ms-1">Action</span>
+                    {% endif %}
+                </div>
+            </div>
+            <i class="bi bi-pen stat-icon"></i>
+        </div>
+        </a>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <div class="card stat-card stat-blue h-100">
+            <div class="card-body">
+                <div class="stat-label">Open Samples (All Labs)</div>
+                <div class="stat-value" data-count="{{ gt.open_total }}">{{ gt.open_total }}</div>
+            </div>
+            <i class="bi bi-collection stat-icon"></i>
+        </div>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <a href="{{ url_for('main.kpi_report', year=gc_overview.fiscal_year, quarter=gc_overview.quarter) }}" class="text-decoration-none">
+        <div class="card stat-card stat-green h-100 stat-card-link">
+            <div class="card-body">
+                <div class="stat-label">Certified This Quarter</div>
+                <div class="stat-value" data-count="{{ gt.certified_qtr }}">{{ gt.certified_qtr }}</div>
+            </div>
+            <i class="bi bi-patch-check stat-icon"></i>
+        </div>
+        </a>
+    </div>
+    <div class="col-sm-6 col-xl-3">
+        <div class="card stat-card stat-orange h-100">
+            <div class="card-body">
+                <div class="stat-label">Overdue Reports</div>
+                <div class="stat-value" data-count="{{ gt.overdue }}">{{ gt.overdue }}</div>
+            </div>
+            <i class="bi bi-exclamation-triangle stat-icon"></i>
+        </div>
+    </div>
+
     {% else %}
     <div class="col-sm-6 col-xl-3">
         <div class="card stat-card stat-blue h-100">
@@ -205,6 +253,166 @@
     </div>
     {% endif %}
 </div>
+
+<!-- ── Government Chemist: All-Labs Overview ──────────────── -->
+{% if gc_overview %}
+{% set gt = gc_overview.totals %}
+<div class="card mb-4">
+    <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <span><i class="bi bi-building me-2 text-primary"></i>All Labs at a Glance
+            <small class="text-muted ms-1">FY {{ gc_overview.fiscal_year }}/{{ (gc_overview.fiscal_year + 1) % 100 }} · {{ gc_overview.quarter_label }}</small>
+        </span>
+        <div class="d-flex gap-2">
+            <a href="{{ url_for('main.kpi_report', year=gc_overview.fiscal_year, quarter=gc_overview.quarter) }}" class="btn btn-sm btn-outline-primary"><i class="bi bi-bullseye me-1"></i>KPI Report</a>
+            <a href="{{ url_for('main.all_branches_report', year=gc_overview.fiscal_year, quarter=gc_overview.quarter) }}" class="btn btn-sm btn-outline-secondary"><i class="bi bi-table me-1"></i>All Branches Report</a>
+        </div>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-hover mb-0 align-middle gc-lab-table" id="gc-lab-table">
+            <thead>
+                <tr>
+                    <th>Lab</th>
+                    <th class="text-end" title="Registered this quarter">Received (Qtr)</th>
+                    <th class="text-end">Awaiting Assignment</th>
+                    <th class="text-end">In Analysis</th>
+                    <th class="text-end" title="Preliminary, Senior Chemist, Deputy review and certificate preparation">In Review</th>
+                    <th class="text-end">Awaiting Signature</th>
+                    <th style="min-width:150px;">Certified (Qtr) vs Target</th>
+                    <th class="text-end" title="Certified this fiscal year">Certified (FYTD)</th>
+                    <th class="text-end" title="Average working days, registration to certification">Avg TAT</th>
+                    <th class="text-end">Overdue</th>
+                    <th class="text-end" title="Certified this quarter with an out-of-spec result">OOS (Qtr)</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for lab in gc_overview.labs %}
+                <tr data-lab="{{ lab.key }}">
+                    <td class="fw-semibold text-nowrap">
+                        <i class="bi {{ lab.icon }} me-1 text-primary"></i>
+                        <a href="{{ url_for(lab.report, year=gc_overview.fiscal_year, quarter=gc_overview.quarter) }}" class="text-decoration-none">{{ lab.name }}</a>
+                    </td>
+                    <td class="text-end">{{ lab.received_qtr }}</td>
+                    <td class="text-end">{{ lab.awaiting_assignment or '–' }}</td>
+                    <td class="text-end">{{ lab.in_analysis or '–' }}</td>
+                    <td class="text-end">{{ lab.in_review or '–' }}</td>
+                    <td class="text-end">
+                        {% if lab.awaiting_signature %}
+                        <span class="badge bg-purple-soft fw-semibold" style="font-size:.78rem;">{{ lab.awaiting_signature }}</span>
+                        {% else %}–{% endif %}
+                    </td>
+                    <td class="gc-certified">
+                        <div class="d-flex justify-content-between" style="font-size:.8rem;">
+                            <span class="fw-semibold text-success">{{ lab.certified_qtr }} {{ lab.doc }}s</span>
+                            {% if lab.target %}
+                            <span class="text-muted">/ {{ lab.target|round|int }} ({{ lab.target_pct }}%)</span>
+                            {% else %}
+                            <span class="text-muted">no target</span>
+                            {% endif %}
+                        </div>
+                        {% if lab.target %}
+                        <div class="progress mt-1" style="height:5px;">
+                            <div class="progress-bar {{ 'bg-success' if lab.target_pct >= 100 else ('bg-info' if lab.target_pct >= 50 else 'bg-warning') }}" style="width: {{ lab.target_pct }}%"></div>
+                        </div>
+                        {% endif %}
+                    </td>
+                    <td class="text-end">{{ lab.certified_fytd }}</td>
+                    <td class="text-end text-nowrap">
+                        {% if lab.avg_tat is not none %}
+                        <span class="{{ 'text-danger fw-semibold' if lab.tat_target and lab.avg_tat > lab.tat_target else '' }}">{{ lab.avg_tat }}d</span>
+                        {% if lab.tat_target %}<small class="text-muted">/ {{ lab.tat_target|round(1) }}</small>{% endif %}
+                        {% else %}–{% endif %}
+                    </td>
+                    <td class="text-end">
+                        {% if lab.overdue %}<span class="badge bg-danger">{{ lab.overdue }}</span>{% else %}–{% endif %}
+                    </td>
+                    <td class="text-end">
+                        {% if lab.oos_qtr %}<span class="badge bg-warning text-dark">{{ lab.oos_qtr }}</span>{% else %}–{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+            <tfoot class="table-light">
+                <tr class="fw-semibold">
+                    <td>All Labs</td>
+                    <td class="text-end">{{ gt.received_qtr }}</td>
+                    <td class="text-end">{{ gt.awaiting_assignment }}</td>
+                    <td class="text-end">{{ gt.in_analysis }}</td>
+                    <td class="text-end">{{ gt.in_review }}</td>
+                    <td class="text-end">{{ gt.awaiting_signature }}</td>
+                    <td>{{ gt.certified_qtr }}{% if gt.target %} <small class="text-muted">/ {{ gt.target|round|int }}</small>{% endif %}</td>
+                    <td class="text-end">{{ gt.certified_fytd }}</td>
+                    <td class="text-end">{{ (gt.avg_tat ~ 'd') if gt.avg_tat is not none else '–' }}</td>
+                    <td class="text-end">{{ gt.overdue }}</td>
+                    <td class="text-end">{{ gt.oos_qtr }}</td>
+                </tr>
+            </tfoot>
+        </table>
+    </div>
+    <div class="card-footer text-muted" style="font-size:.75rem;">
+        Certified counts are by certification date and match the KPI Report and lab reports for the same period.
+    </div>
+</div>
+
+<div class="row g-3 mb-4">
+    <div class="col-lg-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-bar-chart me-2 text-success"></i>Certified per Month (FY to date)</div>
+            <div class="card-body">
+                <div class="gc-trend d-flex align-items-end gap-2">
+                    {% for t in gc_overview.trend %}
+                    <div class="text-center flex-fill">
+                        <div class="small fw-semibold">{{ t.count }}</div>
+                        <div class="gc-trend-bar mx-auto" style="height: {{ ((t.count / gc_overview.trend_max) * 110)|round|int if gc_overview.trend_max else 0 }}px;"></div>
+                        <div class="small text-muted mt-1">{{ t.label }}</div>
+                    </div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-4">
+        <div class="card h-100">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-pen me-2 text-primary"></i>Awaiting Your Signature</span>
+                <a href="{{ url_for('samples.sample_list', status='HOD_REVIEW') }}" class="btn btn-sm btn-outline-primary">View All</a>
+            </div>
+            <ul class="list-group list-group-flush">
+                {% for item in gc_overview.awaiting_signature %}
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                    <div>
+                        <a href="{{ url_for('samples.detail', sample_id=item.sample.id) }}" class="fw-semibold text-decoration-none">{{ item.sample.lab_number }}</a>
+                        <small class="text-muted d-block">{{ item.sample.sample_type.value }} · {{ item.sample.sample_name|truncate(30) }}</small>
+                    </div>
+                    {% if item.days_open is not none %}
+                    <span class="badge {{ 'bg-danger' if item.days_open > 30 else 'bg-secondary' }}">{{ item.days_open }}d open</span>
+                    {% endif %}
+                </li>
+                {% else %}
+                <li class="list-group-item text-muted text-center py-4">Nothing awaiting signature.</li>
+                {% endfor %}
+            </ul>
+        </div>
+    </div>
+    <div class="col-lg-4">
+        <div class="card h-100">
+            <div class="card-header"><i class="bi bi-exclamation-triangle me-2 text-danger"></i>Most Overdue Reports</div>
+            <ul class="list-group list-group-flush">
+                {% for item in gc_overview.overdue_samples %}
+                <li class="list-group-item d-flex justify-content-between align-items-center">
+                    <div>
+                        <a href="{{ url_for('samples.detail', sample_id=item.sample.id) }}" class="fw-semibold text-decoration-none">{{ item.sample.lab_number }}</a>
+                        <small class="text-muted d-block">{{ item.sample.sample_type.value }} · {{ item.sample.status.value }}</small>
+                    </div>
+                    <span class="badge bg-danger">{{ item.days_overdue }}d late</span>
+                </li>
+                {% else %}
+                <li class="list-group-item text-muted text-center py-4">No overdue reports.</li>
+                {% endfor %}
+            </ul>
+        </div>
+    </div>
+</div>
+{% endif %}
 
 <!-- ── Quick Actions ───────────────────────────────────────── -->
 <div class="card mb-4">
@@ -419,6 +627,15 @@
     transform: translateY(-5px);
     box-shadow: 0 14px 32px rgba(0,0,0,.25) !important;
 }
+
+/* Government Chemist overview */
+.gc-lab-table { font-size: .82rem; }
+.gc-lab-table th { font-size: .68rem; text-transform: uppercase; letter-spacing: .02em; vertical-align: middle; line-height: 1.2; }
+.gc-lab-table th, .gc-lab-table td { padding: .55rem .5rem; }
+.gc-trend { height: 160px; }
+.gc-trend-bar { width: 70%; max-width: 28px; min-height: 2px; background: var(--dgc-secondary, #2e86c1); border-radius: 4px 4px 0 0; }
+.bg-purple-soft { background: #ede9fe; color: #6d28d9; }
+[data-bs-theme="dark"] .bg-purple-soft { background: #2e1065; color: #c4b5fd; }
 
 /* Preliminary review needs-review badge on stat card */
 .stat-needs-review-badge {
