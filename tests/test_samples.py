@@ -3360,6 +3360,13 @@ def test_hod_workflow_return_accepts_prebuilt_reasons(app, client):
         sample = db.session.get(Sample, sample_id)
         assert sample.status == SampleStatus.ACCEPTED
         assert sample.hod_return_reason == 'Reasons: Incomplete results / missing data'
+        entry = AuditLog.query.filter_by(
+            action='HOD_WORKFLOW_RETURN', entity_id=sample_id,
+        ).order_by(AuditLog.id.desc()).first()
+        assert entry is not None
+        details = json.loads(entry.details)
+        assert details['return_reasons'] == ['Incomplete results / missing data']
+        assert details['reason'] == 'Reasons: Incomplete results / missing data'
 
 
 def test_hod_workflow_return_still_requires_some_reason(app, client):
