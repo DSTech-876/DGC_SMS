@@ -311,7 +311,7 @@
                         </div>
                         {% if lab.target %}
                         <div class="progress mt-1" style="height:5px;">
-                            <div class="progress-bar {{ 'bg-success' if lab.target_pct >= 100 else ('bg-info' if lab.target_pct >= 50 else 'bg-warning') }}" style="width: {{ lab.target_pct }}%"></div>
+                            <div class="progress-bar {{ 'bg-success' if lab.target_pct >= 100 else ('bg-info' if lab.target_pct >= 50 else 'bg-warning') }}" style="width: {{ lab.target_bar_pct }}%"></div>
                         </div>
                         {% endif %}
                     </td>

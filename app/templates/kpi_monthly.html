@@ -58,11 +58,7 @@
             <div class="card-body py-3">
                 <div class="text-muted small fw-semibold text-uppercase mb-1">Certified / Completed</div>
                 <div class="fs-2 fw-bold text-success">{{ total_cert }}</div>
-                {% if total_reg > 0 %}
-                <small class="text-muted">{{ ((total_cert / total_reg) * 100) | round(1) }}% completion rate</small>
-                {% else %}
-                <small class="text-muted">—</small>
-                {% endif %}
+                <small class="text-muted">by certification date</small>
             </div>
         </div>
     </div>
@@ -91,7 +87,9 @@
 <!-- Monthly data table -->
 <div class="card mb-4">
     <div class="card-header d-flex align-items-center justify-content-between">
-        <span><i class="bi bi-table me-1"></i>{{ lab_label }} — FY {{ year }}/{{ year + 1 }} by Month</span>
+        <span><i class="bi bi-table me-1"></i>{{ lab_label }} — FY {{ year }}/{{ year + 1 }} by Month
+            <small class="text-muted d-block" style="font-size:.75rem;">Registered and tests performed follow the registration month; Certified / Completed follows the certification month, matching the quarterly KPI pages and lab reports.</small>
+        </span>
     </div>
     <div class="table-responsive">
         <table class="table table-hover table-sm mb-0 align-middle">
@@ -100,30 +98,16 @@
                     <th>Month</th>
                     <th class="text-end">Total Registered</th>
                     <th class="text-end">Certified / Completed</th>
-                    <th class="text-end">Completion %</th>
                     <th class="text-end">Tests Performed</th>
                 </tr>
             </thead>
             <tbody>
                 {% for row in months_data %}
-                <tr {% if row.total == 0 %}class="text-muted"{% endif %}>
+                <tr {% if row.total == 0 and row.certified == 0 %}class="text-muted"{% endif %}>
                     <td class="fw-semibold">{{ row.month_name }} {{ row.year }}</td>
                     <td class="text-end">{{ row.total if row.total > 0 else '—' }}</td>
                     <td class="text-end {% if row.certified > 0 %}text-success fw-semibold{% endif %}">
                         {{ row.certified if row.certified > 0 else '—' }}
-                    </td>
-                    <td class="text-end">
-                        {% if row.total > 0 %}
-                        <div class="d-flex align-items-center justify-content-end gap-2">
-                            <div class="progress flex-grow-1" style="height:6px;max-width:80px;">
-                                <div class="progress-bar bg-success" role="progressbar"
-                                     style="width:{{ ((row.certified / row.total) * 100) | int }}%"></div>
-                            </div>
-                            <span class="small">{{ ((row.certified / row.total) * 100) | round(1) }}%</span>
-                        </div>
-                        {% else %}
-                        —
-                        {% endif %}
                     </td>
                     <td class="text-end fw-semibold">
                         {% if row.tests_performed > 0 %}
@@ -134,7 +118,7 @@
                     </td>
                 </tr>
                 {% else %}
-                <tr><td colspan="5" class="text-center text-muted py-4">No data found for this period.</td></tr>
+                <tr><td colspan="4" class="text-center text-muted py-4">No data found for this period.</td></tr>
                 {% endfor %}
             </tbody>
             <tfoot class="table-light fw-bold">
@@ -142,9 +126,6 @@
                     <td>Total</td>
                     <td class="text-end">{{ total_reg }}</td>
                     <td class="text-end text-success">{{ total_cert }}</td>
-                    <td class="text-end">
-                        {% if total_reg > 0 %}{{ ((total_cert / total_reg) * 100) | round(1) }}%{% else %}—{% endif %}
-                    </td>
                     <td class="text-end"><span class="badge bg-primary">{{ total_tests }}</span></td>
                 </tr>
             </tfoot>
