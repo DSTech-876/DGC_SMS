@@ -336,11 +336,11 @@
                     <th class="text-center" title="Pharmaceutical + Not-Registered Pharm">
                         <i class="bi bi-capsule me-1" style="color:#6f42c1;"></i>Pharm
                     </th>
-                    <th class="text-center text-nowrap">
+                    <th class="text-center text-nowrap" title="No preliminary return or rejection recorded; counts only units with a recorded preliminary approval">
                         <i class="bi bi-check-circle-fill me-1 text-success"></i>
                         Accepted on<br>First Submission
                     </th>
-                    <th class="text-center text-nowrap">
+                    <th class="text-center text-nowrap" title="Preliminary review outcome was Returned for Correction or Not Accepted">
                         <i class="bi bi-arrow-counterclockwise me-1 text-danger"></i>
                         Returned for<br>Correction
                     </th>
@@ -363,6 +363,9 @@
                         <i class="bi bi-chevron-right ms-1 text-muted" style="font-size:0.75rem;"></i>
                         <div class="text-muted fw-normal" style="font-size:0.72rem;">
                             {{ total_tests }} {{ 'sample' if count_by == 'sample' else 'assignment' }}{{ 's' if total_tests != 1 else '' }}
+                            {% if analyst.pending_review > 0 %}
+                            <span class="ms-1" title="Not yet preliminary-reviewed; excluded from Accepted/Returned">({{ analyst.pending_review }} awaiting review)</span>
+                            {% endif %}
                         </div>
                     </td>
 

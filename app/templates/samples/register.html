@@ -327,8 +327,9 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // ── Date received vs registration date check ──
     const TODAY_ISO = {{ today_iso|tojson }};
-    const form = document.querySelector('form[method="POST"]');
     const dateInput = document.getElementById('date_received');
+    // Select the registration form specifically; the navbar may render other POST forms first.
+    const form = dateInput ? dateInput.closest('form') : null;
     const actionField = document.getElementById('date_mismatch_action');
     const reasonField = document.getElementById('date_mismatch_reason');
     const modalEl = document.getElementById('dateMismatchModal');
