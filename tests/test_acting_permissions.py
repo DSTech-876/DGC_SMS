@@ -45,6 +45,8 @@ def _register_sample(client, lab_number='TOX-100', sample_type='TOXICOLOGY'):
         'sample_name': 'Perm Sample',
         'sample_type': sample_type,
         'date_received': '2026-01-15',
+        'date_mismatch_action': 'proceed',
+        'date_mismatch_reason': 'Sample logged after receipt (test).',
         'description': 'Test sample',
         'quantity': '50ml',
     }, follow_redirects=True)

@@ -150,6 +150,7 @@
                             {% endfor %}
                         </div>
 
+                        {% include 'samples/_return_reasons.html' %}
                         <div class="col-12">
                             {{ form.review_comments.label(class="form-label fw-semibold") }}
                             {{ form.review_comments(class="form-control", rows=4, placeholder="Enter review comments") }}
@@ -166,4 +167,19 @@
         </div>
     </div>
 </div>
+
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    var actionSelect = document.getElementById('action');
+    var returnReasonsContainer = document.getElementById('returnReasonsContainer');
+    function toggleReturnReasons() {
+        if (!actionSelect || !returnReasonsContainer) return;
+        returnReasonsContainer.classList.toggle('d-none', actionSelect.value !== 'returned');
+    }
+    if (actionSelect) {
+        actionSelect.addEventListener('change', toggleReturnReasons);
+        toggleReturnReasons();
+    }
+});
+</script>
 {% endblock %}

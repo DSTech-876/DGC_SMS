@@ -34,6 +34,7 @@ from app.forms import (
     InvoiceCreateForm, InvoiceItemForm,
     MarkOutOfSpecForm,
     BRANCH_TEST_NAMES, BRANCH_TEST_REFERENCES,
+    return_reason_choices, compose_return_comments,
 )
 from app.notifications import (
     notify_sample_uploaded, notify_sample_assigned,
@@ -399,6 +400,13 @@ def register():
         form.sample_type.data = selected_type
 
     is_pharma = selected_type in ('PHARMACEUTICAL', 'PHARMACEUTICAL_NR')
+    today = jamaica_now().date()
+
+    def _render():
+        return render_template(
+            'samples/register.html', form=form, is_pharma=is_pharma,
+            today_iso=today.isoformat(),
+        )
 
     if form.validate_on_submit():
         branch = Branch[form.sample_type.data]
@@ -410,10 +418,47 @@ def register():
             lab_number = _generate_lab_number(branch)
         elif not lab_number:
             flash('Lab number is required.', 'danger')
-            return render_template('samples/register.html', form=form, is_pharma=is_pharma)
+            return _render()
 
         # Date received is always manually entered
         date_received = form.date_received.data
+
+        # Date-received vs registration-date check.  When they differ the
+        # officer must either proceed with a documented reason, or register
+        # with today's date and request a back-date for the entered date.
+        mismatch_action = (form.date_mismatch_action.data or '').strip()
+        mismatch_reason = (form.date_mismatch_reason.data or '').strip()
+        entered_date_received = date_received
+        pending_backdate = False
+        if date_received != today:
+            if mismatch_action == 'proceed':
+                if not mismatch_reason:
+                    form.date_mismatch_reason.errors.append(
+                        'A reason is required when the date received differs '
+                        'from the registration date.')
+                    flash('Please provide a reason for registering with a '
+                          'different date received.', 'danger')
+                    return _render()
+            elif mismatch_action == 'backdate':
+                if not mismatch_reason:
+                    form.date_mismatch_reason.errors.append(
+                        'A justification is required for the back-date request.')
+                    flash('Please provide a justification for the back-date '
+                          'request.', 'danger')
+                    return _render()
+                date_received = today
+                pending_backdate = True
+            else:
+                form.date_received.errors.append(
+                    f'Date received ({date_received.isoformat()}) differs from '
+                    f'today\'s registration date ({today.isoformat()}). '
+                    'Confirm whether to proceed with a reason or request a back-date.')
+                flash('The date received differs from the registration date. '
+                      'Please confirm how to proceed.', 'warning')
+                return _render()
+        else:
+            mismatch_action = ''
+            mismatch_reason = ''
 
         sample = Sample(
             lab_number=lab_number,
@@ -496,7 +541,7 @@ def register():
             db.session.rollback()
             current_app.logger.exception('Failed to flush new sample %r', lab_number)
             flash(f'An error occurred while registering the sample: {exc}', 'danger')
-            return render_template('samples/register.html', form=form, is_pharma=is_pharma)
+            return _render()
 
         # Create document version for scanned file
         if form.scanned_file.data:
@@ -510,10 +555,56 @@ def register():
                 uploaded_by=current_user.id,
             ))
 
-        _add_history(sample, 'Sample Registered',
-                     f'Registered by {current_user.full_name}',
+        reg_details = f'Registered by {current_user.full_name}'
+        if mismatch_action == 'proceed':
+            reg_details += (
+                f'. Date received ({date_received.isoformat()}) differs from '
+                f'registration date ({today.isoformat()}). Reason: {mismatch_reason}')
+        _add_history(sample, 'Sample Registered', reg_details,
                      action_type='Original Submission',
                      object_affected='Sample')
+
+        bdr = None
+        if pending_backdate:
+            bdr = BackDateRequest(
+                sample_id=sample.id,
+                assignment_id=None,
+                field_name='date_received',
+                original_date=today.isoformat(),
+                proposed_date=entered_date_received.isoformat(),
+                reason=mismatch_reason,
+                requested_by=current_user.id,
+            )
+            db.session.add(bdr)
+            _add_history(
+                sample, 'Back-Date Requested',
+                (f'{current_user.full_name} requested to change Date Received '
+                 f'from {today.isoformat()} to {entered_date_received.isoformat()} '
+                 f'at registration. Reason: {mismatch_reason}'),
+                action_type='Back-Date Request',
+                object_affected='Sample',
+                change_description=(
+                    f'date_received: {today.isoformat()} → '
+                    f'{entered_date_received.isoformat()} '
+                    f'(requested by {current_user.full_name})'),
+            )
+            db.session.add(AuditLog(
+                action='BACKDATE_REQUESTED',
+                entity_type='Sample',
+                entity_id=sample.id,
+                entity_label=sample.lab_number,
+                details=json.dumps({
+                    'lab_number': sample.lab_number,
+                    'field': 'Date Received',
+                    'original_date': today.isoformat(),
+                    'proposed_date': entered_date_received.isoformat(),
+                    'reason': mismatch_reason,
+                    'requested_by': current_user.full_name,
+                    'source': 'registration',
+                }),
+                performed_by=current_user.id,
+            ))
+
         db.session.add(AuditLog(
             action='SAMPLE_REGISTERED',
             entity_type='Sample',
@@ -524,6 +615,9 @@ def register():
                 'sample_name': sample.sample_name,
                 'sample_type': sample.sample_type.value,
                 'date_received': sample.date_received.isoformat() if sample.date_received else None,
+                'date_registered': today.isoformat(),
+                'date_mismatch_action': mismatch_action or None,
+                'date_mismatch_reason': mismatch_reason or None,
                 'registered_by': current_user.full_name,
             }),
             performed_by=current_user.id,
@@ -535,15 +629,21 @@ def register():
             db.session.rollback()
             current_app.logger.exception('Failed to commit new sample %r', lab_number)
             flash(f'An error occurred while registering the sample: {exc}', 'danger')
-            return render_template('samples/register.html', form=form, is_pharma=is_pharma)
+            return _render()
 
         notify_sample_uploaded(sample)
+        if bdr is not None:
+            notify_backdate_request_submitted(bdr)
         db.session.commit()
 
         flash(f'Sample {sample.lab_number} registered successfully.', 'success')
+        if bdr is not None:
+            flash(f'Registered with today\'s date received ({today.isoformat()}); '
+                  f'a back-date request to {entered_date_received.isoformat()} '
+                  'has been submitted for approval.', 'info')
         return redirect(url_for('samples.detail', sample_id=sample.id))
 
-    return render_template('samples/register.html', form=form, is_pharma=is_pharma)
+    return _render()
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +691,7 @@ def detail(sample_id):
         sample_images=sample_images,
         sample_image_form=sample_image_form,
         today_date=date.today(),
+        return_reason_choices=return_reason_choices(),
         document_versions=document_versions,
         review_histories=review_pagination.items,
         review_pagination=review_pagination,
@@ -1857,6 +1958,7 @@ def preliminary_review(assignment_id):
     ).all()
 
     form = PreliminaryReviewForm()
+    form.load_return_reason_choices()
     if form.validate_on_submit():
         action = form.action.data
 
@@ -1891,7 +1993,8 @@ def preliminary_review(assignment_id):
             )
 
         now = jamaica_now()
-        comments = form.review_comments.data
+        return_reasons = form.return_reasons.data if action != 'approved' else []
+        comments = compose_return_comments(return_reasons, form.review_comments.data)
 
         # Save checklist answers
         checklist = {}
@@ -2011,6 +2114,7 @@ def preliminary_review(assignment_id):
                 'tests': reviewed_names,
                 'outcome': action,
                 'reviewed_by': current_user.full_name,
+                'return_reasons': return_reasons or None,
                 'comments': comments or None,
             }),
             performed_by=current_user.id,
@@ -2331,6 +2435,7 @@ def review_report(assignment_id):
         sibling_assignments = [assignment]
 
     form = ReportReviewForm()
+    form.load_return_reason_choices()
 
     # Populate reassignment choices (only used in per-test mode)
     chemists = User.query.filter(
@@ -2350,7 +2455,8 @@ def review_report(assignment_id):
     if form.validate_on_submit():
         action = form.action.data
         now = jamaica_now()
-        comments = form.review_comments.data
+        return_reasons = form.return_reasons.data if action == 'returned' else []
+        comments = compose_return_comments(return_reasons, form.review_comments.data)
         out_of_spec_flag = form.out_of_spec.data
 
         # Pre-fetch existing review counts to avoid N+1 queries
@@ -2452,6 +2558,7 @@ def review_report(assignment_id):
                 'out_of_spec': out_of_spec_flag,
                 'reviewed_by': current_user.full_name,
                 'reassignment': reassign_msg.strip() or None,
+                'return_reasons': return_reasons or None,
                 'comments': comments or None,
             }),
             performed_by=current_user.id,
@@ -2620,9 +2727,12 @@ def deputy_review(sample_id):
         return redirect(url_for('samples.detail', sample_id=sample.id))
 
     form = DeputyReviewForm()
+    form.load_return_reason_choices()
     if form.validate_on_submit():
         action = form.action.data
         now = jamaica_now()
+        return_reasons = form.return_reasons.data if action == 'returned' else []
+        comments = compose_return_comments(return_reasons, form.review_comments.data)
 
         # Log the review in ReviewHistory
         prev_count = ReviewHistory.query.filter_by(
@@ -2636,10 +2746,10 @@ def deputy_review(sample_id):
             action=action,
             reviewer_id=current_user.id,
             reviewed_at=now,
-            comments=form.review_comments.data,
+            comments=comments,
         ))
 
-        sample.deputy_review_comments = form.review_comments.data
+        sample.deputy_review_comments = comments
         sample.deputy_reviewed_by = current_user.id
         sample.deputy_reviewed_at = now
 
@@ -2661,13 +2771,13 @@ def deputy_review(sample_id):
             _add_history(
                 sample, 'Deputy Review Returned',
                 (f'{current_user.full_name} returned submission to '
-                 f'Senior Chemist. Comments: {form.review_comments.data or "N/A"}'),
+                 f'Senior Chemist. Comments: {comments or "N/A"}'),
                 action_type='Deputy Review',
                 object_affected='Sample',
                 change_description=(
                     f'Returned by Deputy Government Chemist '
                     f'{current_user.full_name}. '
-                    f'Comments: {form.review_comments.data or "N/A"}'),
+                    f'Comments: {comments or "N/A"}'),
             )
 
         audit_action = f'DEPUTY_REVIEW_{action.upper()}'
@@ -2681,7 +2791,8 @@ def deputy_review(sample_id):
                 'sample_name': sample.sample_name,
                 'outcome': action,
                 'reviewed_by': current_user.full_name,
-                'comments': form.review_comments.data or None,
+                'return_reasons': return_reasons or None,
+                'comments': comments or None,
             }),
             performed_by=current_user.id,
         ))
@@ -2946,9 +3057,12 @@ def hod_review(sample_id):
         return redirect(url_for('samples.detail', sample_id=sample.id))
 
     form = HODReviewForm()
+    form.load_return_reason_choices()
     if form.validate_on_submit():
         action = form.action.data
         now = jamaica_now()
+        return_reasons = form.return_reasons.data if action == 'returned' else []
+        comments = compose_return_comments(return_reasons, form.review_comments.data)
 
         # Log the review in ReviewHistory
         prev_count = ReviewHistory.query.filter_by(
@@ -2962,10 +3076,10 @@ def hod_review(sample_id):
             action=action,
             reviewer_id=current_user.id,
             reviewed_at=now,
-            comments=form.review_comments.data,
+            comments=comments,
         ))
 
-        sample.hod_review_comments = form.review_comments.data
+        sample.hod_review_comments = comments
         sample.hod_reviewed_by = current_user.id
         sample.hod_reviewed_at = now
 
@@ -2990,12 +3104,12 @@ def hod_review(sample_id):
                 sample, 'Certificate Returned by HOD',
                 (f'Government Chemist {current_user.full_name} returned '
                  f'certificate for correction. '
-                 f'Comments: {form.review_comments.data or "N/A"}'),
+                 f'Comments: {comments or "N/A"}'),
                 action_type='HOD Review',
                 object_affected='Certificate of Analysis',
                 change_description=(
                     f'Returned by Government Chemist {current_user.full_name}. '
-                    f'Comments: {form.review_comments.data or "N/A"}'),
+                    f'Comments: {comments or "N/A"}'),
             )
 
         audit_action = 'CERTIFICATE_SIGNED' if action == 'sign' else 'HOD_REVIEW_RETURNED'
@@ -3009,7 +3123,8 @@ def hod_review(sample_id):
                 'sample_name': sample.sample_name,
                 'outcome': action,
                 'reviewed_by': current_user.full_name,
-                'comments': form.review_comments.data or None,
+                'return_reasons': return_reasons or None,
+                'comments': comments or None,
             }),
             performed_by=current_user.id,
         ))
@@ -4012,12 +4127,18 @@ def hod_workflow_return(sample_id):
         return redirect(url_for('samples.detail', sample_id=sample.id))
 
     target_stage_str = request.form.get('target_stage', '').strip()
-    reason = request.form.get('return_reason', '').strip()
+    free_text_reason = request.form.get('return_reason', '').strip()
+    valid_reasons = {v for v, _ in return_reason_choices()}
+    selected_reasons = [
+        r for r in request.form.getlist('return_reasons') if r in valid_reasons
+    ]
 
-    # Validate reason
-    if not reason or len(reason) < 10:
-        flash('Please provide a detailed reason (minimum 10 characters).', 'danger')
+    # Validate reason: either pre-built reasons or a detailed free-text reason
+    if not selected_reasons and (not free_text_reason or len(free_text_reason) < 10):
+        flash('Please select at least one return reason or provide a detailed '
+              'reason (minimum 10 characters).', 'danger')
         return redirect(url_for('samples.detail', sample_id=sample.id))
+    reason = compose_return_comments(selected_reasons, free_text_reason)
 
     # Validate target stage
     valid_targets = HOD_RETURN_TARGETS.get(sample.status, [])

@@ -358,6 +358,69 @@ class MultiCheckboxField(SelectMultipleField):
                 raise ValidationError(f'Invalid choice: {d}')
 
 
+# ---------------------------------------------------------------------------
+# General return reasons – pre-built list offered whenever a report is
+# returned (preliminary / Senior Chemist / Deputy / HOD review and the HOD
+# workflow-return action).  Admins may override via DropdownConfig
+# category 'return_reason'; these are the fallback defaults.
+# ---------------------------------------------------------------------------
+
+DEFAULT_RETURN_REASONS = [
+    'Calculation error',
+    'Incorrect or missing units',
+    'Transcription error',
+    'Incomplete results / missing data',
+    'Missing or incorrect sample identification',
+    'Missing signature or date',
+    'Incorrect method or reference cited',
+    'Raw data / printouts not attached',
+    'Illegible or unclear entries',
+    'Corrections not made properly',
+    'Results outside acceptance criteria not addressed',
+    'Formatting / template not followed',
+    'Conclusion does not match results',
+    'Other (see comments)',
+]
+
+
+def return_reason_choices():
+    """Return (value, label) choices for the general return-reason list.
+
+    Uses admin-configured DropdownConfig entries (category 'return_reason')
+    when present, otherwise falls back to DEFAULT_RETURN_REASONS.
+    """
+    from app.models import DropdownConfig
+    try:
+        db_choices = DropdownConfig.choices_for('return_reason')
+    except Exception:  # pragma: no cover - table may not exist yet
+        db_choices = []
+    if db_choices:
+        return db_choices
+    return [(r, r) for r in DEFAULT_RETURN_REASONS]
+
+
+def compose_return_comments(reasons, comments):
+    """Combine selected pre-built reasons with free-text comments."""
+    reasons = [r for r in (reasons or []) if r]
+    comments = (comments or '').strip()
+    if not reasons:
+        return comments or None
+    text = 'Reasons: ' + '; '.join(reasons)
+    if comments:
+        text += '\n\nComments: ' + comments
+    return text
+
+
+class ReturnReasonsMixin:
+    """Adds a multi-select of general return reasons to a review form."""
+    return_reasons = MultiCheckboxField(
+        'Return Reasons', choices=[], validators=[Optional()],
+    )
+
+    def load_return_reason_choices(self):
+        self.return_reasons.choices = return_reason_choices()
+
+
 class UserCreateForm(FlaskForm):
     first_name = StringField('First Name', validators=[DataRequired(), Length(max=120)])
     last_name = StringField('Last Name', validators=[DataRequired(), Length(max=120)])
@@ -458,6 +521,18 @@ class SampleRegisterForm(FlaskForm):
     patient_name = StringField('Patient Name (Toxicology)', validators=[Optional(), Length(max=255)])
     source = StringField('Source', validators=[Optional(), Length(max=255)])
     date_received = DateField('Date Received', validators=[DataRequired()])
+    # Populated by the date-mismatch confirmation pop-up when the date
+    # received differs from the registration date (today).
+    #   'proceed'  -> register as entered; date_mismatch_reason required
+    #   'backdate' -> register with today's date and raise a back-date request
+    date_mismatch_action = SelectField(
+        'Date Mismatch Action',
+        choices=[('', ''), ('proceed', 'Proceed'), ('backdate', 'Request Back-Date')],
+        validators=[Optional()],
+    )
+    date_mismatch_reason = TextAreaField(
+        'Reason for Date Difference', validators=[Optional(), Length(max=1000)],
+    )
     expected_report_date = None
     scanned_file = FileField(
         'Submission Form',
@@ -875,7 +950,7 @@ class ReportSubmitForm(FlaskForm):
     submit = SubmitField('Submit Report')
 
 
-class PreliminaryReviewForm(FlaskForm):
+class PreliminaryReviewForm(ReturnReasonsMixin, FlaskForm):
     """Preliminary administrative / completeness review by Officer.
     Each checklist item uses Yes/No/N/A (tri-state) with visual indicators:
     Yes → Green, No → Red, N/A → Yellow.
@@ -1011,7 +1086,7 @@ class PreliminaryReviewForm(FlaskForm):
         return False
 
 
-class ReportReviewForm(FlaskForm):
+class ReportReviewForm(ReturnReasonsMixin, FlaskForm):
     """Senior Chemist Review."""
     action = SelectField(
         'Decision',
@@ -1058,7 +1133,7 @@ class SubmitToDeputyForm(FlaskForm):
     submit = SubmitField('Submit to Deputy Government Chemist')
 
 
-class DeputyReviewForm(FlaskForm):
+class DeputyReviewForm(ReturnReasonsMixin, FlaskForm):
     """Deputy Government Chemist reviews submission."""
     action = SelectField(
         'Decision',
@@ -1101,7 +1176,7 @@ class CertificateForm(FlaskForm):
     submit = SubmitField('Submit Certificate for HOD Review')
 
 
-class HODReviewForm(FlaskForm):
+class HODReviewForm(ReturnReasonsMixin, FlaskForm):
     """Government Chemist (HOD) reviews and signs Certificate of Analysis."""
     action = SelectField(
         'Decision',
@@ -1305,6 +1380,7 @@ DROPDOWN_CATEGORY_CHOICES = _sort_choices([
     ('invoice_test', 'Invoice Test Items'),
     ('formulation_type', 'Formulation Types'),
     ('toxicology_sample_type', 'Toxicology Sample Types'),
+    ('return_reason', 'Return Reasons (General)'),
 ])
 
 

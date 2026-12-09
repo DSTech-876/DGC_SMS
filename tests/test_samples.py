@@ -48,6 +48,8 @@ def _register_sample(client):
         'sample_name': 'Test Substance',
         'sample_type': 'TOXICOLOGY',
         'date_received': '2026-01-15',
+        'date_mismatch_action': 'proceed',
+        'date_mismatch_reason': 'Sample logged after receipt (test).',
         'description': 'Test sample',
         'quantity': '50ml',
     }, follow_redirects=True)
@@ -1241,6 +1243,8 @@ def test_full_workflow_pharma_with_summary(app, client):
         'sample_name': 'Test Drug',
         'sample_type': 'PHARMACEUTICAL',
         'date_received': '2026-01-15',
+        'date_mismatch_action': 'proceed',
+        'date_mismatch_reason': 'Sample logged after receipt (test).',
     }, follow_redirects=True)
     client.get('/auth/logout')
 
@@ -1959,6 +1963,8 @@ def _register_sample_with_lab(client, lab, name='Test Sample'):
         'sample_name': name,
         'sample_type': 'TOXICOLOGY',
         'date_received': '2026-01-15',
+        'date_mismatch_action': 'proceed',
+        'date_mismatch_reason': 'Sample logged after receipt (test).',
         'description': 'Test',
         'quantity': '50ml',
     }, follow_redirects=True)
@@ -3057,3 +3063,329 @@ def test_mark_out_of_spec_shows_badge_on_detail_page(app, client):
     resp = client.get(f'/samples/{sid}')
     assert resp.status_code == 200
     assert b'Out of Spec' in resp.data
+
+
+# ---------------------------------------------------------------------------
+# Registration: date received vs registration date check
+# ---------------------------------------------------------------------------
+
+def _register_with_date(client, lab, date_received, **extra):
+    data = {
+        'lab_number': lab,
+        'sample_name': 'Dated Sample',
+        'sample_type': 'TOXICOLOGY',
+        'date_received': date_received,
+        'description': 'Test',
+        'quantity': '50ml',
+    }
+    data.update(extra)
+    return client.post('/samples/register', data=data, follow_redirects=True)
+
+
+def test_register_same_day_needs_no_confirmation(app, client):
+    from app.models import jamaica_now
+    _setup_users(app)
+    _login(client, 'officer')
+    today = jamaica_now().date().isoformat()
+    resp = _register_with_date(client, 'TOX-D1', today)
+    assert b'registered successfully' in resp.data
+    with app.app_context():
+        assert Sample.query.filter_by(lab_number='TOX-D1').first() is not None
+
+
+def test_register_mismatched_date_blocked_without_decision(app, client):
+    _setup_users(app)
+    _login(client, 'officer')
+    resp = _register_with_date(client, 'TOX-D2', '2026-01-15')
+    assert b'differs from the registration date' in resp.data
+    with app.app_context():
+        assert Sample.query.filter_by(lab_number='TOX-D2').first() is None
+
+    # Proceeding without a reason is also blocked
+    resp = _register_with_date(client, 'TOX-D2', '2026-01-15',
+                               date_mismatch_action='proceed')
+    assert b'provide a reason' in resp.data
+    with app.app_context():
+        assert Sample.query.filter_by(lab_number='TOX-D2').first() is None
+
+
+def test_register_mismatched_date_proceed_with_reason(app, client):
+    _setup_users(app)
+    _login(client, 'officer')
+    resp = _register_with_date(client, 'TOX-D3', '2026-01-15',
+                               date_mismatch_action='proceed',
+                               date_mismatch_reason='Received over the weekend.')
+    assert b'registered successfully' in resp.data
+    with app.app_context():
+        from app.models import BackDateRequest
+        sample = Sample.query.filter_by(lab_number='TOX-D3').first()
+        assert sample.date_received == date(2026, 1, 15)
+        assert BackDateRequest.query.filter_by(sample_id=sample.id).count() == 0
+        hist = SampleHistory.query.filter_by(
+            sample_id=sample.id, action='Sample Registered').first()
+        assert 'Received over the weekend.' in hist.details
+        audit = AuditLog.query.filter_by(
+            action='SAMPLE_REGISTERED', entity_id=sample.id).first()
+        details = json.loads(audit.details)
+        assert details['date_mismatch_action'] == 'proceed'
+        assert details['date_mismatch_reason'] == 'Received over the weekend.'
+
+
+def test_register_mismatched_date_backdate_creates_request(app, client):
+    from app.models import jamaica_now
+    _setup_users(app)
+    _login(client, 'officer')
+    today = jamaica_now().date()
+    resp = _register_with_date(client, 'TOX-D4', '2026-01-15',
+                               date_mismatch_action='backdate',
+                               date_mismatch_reason='Courier delivered late.')
+    assert b'registered successfully' in resp.data
+    assert b'back-date request' in resp.data
+    with app.app_context():
+        from app.models import BackDateRequest
+        sample = Sample.query.filter_by(lab_number='TOX-D4').first()
+        # Registered with today's date; back-date request targets entered date
+        assert sample.date_received == today
+        bdr = BackDateRequest.query.filter_by(sample_id=sample.id).one()
+        assert bdr.field_name == 'date_received'
+        assert bdr.status == 'pending'
+        assert bdr.original_date == today.isoformat()
+        assert bdr.proposed_date == '2026-01-15'
+        assert bdr.reason == 'Courier delivered late.'
+
+    # Back-date path also requires a justification
+    resp = _register_with_date(client, 'TOX-D5', '2026-01-15',
+                               date_mismatch_action='backdate')
+    assert b'justification' in resp.data
+    with app.app_context():
+        assert Sample.query.filter_by(lab_number='TOX-D5').first() is None
+
+
+# ---------------------------------------------------------------------------
+# Pre-built return reasons on report returns
+# ---------------------------------------------------------------------------
+
+def _advance_to_deputy_review(app, client, chemist_id):
+    """Register -> assign -> report -> prelim approve -> SC accept -> submit to deputy."""
+    _login(client, 'officer')
+    _register_sample(client)
+    client.get('/auth/logout')
+
+    _login(client, 'senior')
+    with app.app_context():
+        sample = Sample.query.first()
+    client.post(f'/samples/{sample.id}/assign', data={
+        'chemist_ids': [chemist_id],
+        'test_name': 'Test',
+    })
+    client.get('/auth/logout')
+
+    _login(client, 'chemist')
+    with app.app_context():
+        assignment = SampleAssignment.query.first()
+    client.post(f'/samples/assignment/{assignment.id}/report', data={
+        'report_text': 'Results.',
+        'report_file': _report_file(),
+    }, content_type='multipart/form-data')
+    client.get('/auth/logout')
+
+    _login(client, 'officer')
+    client.post(f'/samples/assignment/{assignment.id}/preliminary-review', data={
+        'action': 'approved',
+    })
+    client.get('/auth/logout')
+
+    _login(client, 'senior')
+    client.post(f'/samples/assignment/{assignment.id}/review', data={
+        'action': 'accepted',
+    })
+    client.post(f'/samples/{sample.id}/submit-to-deputy', data={})
+    client.get('/auth/logout')
+    return sample.id, assignment.id
+
+
+def test_senior_chemist_return_with_prebuilt_reasons(app, client):
+    officer_id, sc_id, chemist_id, deputy_id, hod_id = _setup_users(app)
+    _login(client, 'officer')
+    _register_sample(client)
+    client.get('/auth/logout')
+
+    _login(client, 'senior')
+    with app.app_context():
+        sample = Sample.query.first()
+    client.post(f'/samples/{sample.id}/assign', data={
+        'chemist_ids': [chemist_id], 'test_name': 'Test',
+    })
+    client.get('/auth/logout')
+
+    _login(client, 'chemist')
+    with app.app_context():
+        assignment = SampleAssignment.query.first()
+    client.post(f'/samples/assignment/{assignment.id}/report', data={
+        'report_text': 'Results.', 'report_file': _report_file(),
+    }, content_type='multipart/form-data')
+    client.get('/auth/logout')
+
+    _login(client, 'officer')
+    client.post(f'/samples/assignment/{assignment.id}/preliminary-review', data={
+        'action': 'approved',
+    })
+    client.get('/auth/logout')
+
+    _login(client, 'senior')
+    resp = client.get(f'/samples/assignment/{assignment.id}/review')
+    assert b'Calculation error' in resp.data
+    assert b'return_reasons' in resp.data
+
+    resp = client.post(f'/samples/assignment/{assignment.id}/review', data={
+        'action': 'returned',
+        'return_reasons': ['Calculation error', 'Missing signature or date'],
+        'review_comments': 'See page 2.',
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+
+    with app.app_context():
+        a = db.session.get(SampleAssignment, assignment.id)
+        assert a.status == AssignmentStatus.RETURNED
+        assert 'Reasons: Calculation error; Missing signature or date' in a.review_comments
+        assert 'Comments: See page 2.' in a.review_comments
+        rh = ReviewHistory.query.filter_by(
+            assignment_id=a.id, review_type='technical').first()
+        assert 'Calculation error' in rh.comments
+        audit = AuditLog.query.filter_by(action='TECHNICAL_REVIEW_RETURNED').first()
+        assert json.loads(audit.details)['return_reasons'] == [
+            'Calculation error', 'Missing signature or date']
+
+
+def test_senior_chemist_return_rejects_unknown_reason(app, client):
+    officer_id, sc_id, chemist_id, deputy_id, hod_id = _setup_users(app)
+    _login(client, 'officer')
+    _register_sample(client)
+    client.get('/auth/logout')
+    _login(client, 'senior')
+    with app.app_context():
+        sample = Sample.query.first()
+    client.post(f'/samples/{sample.id}/assign', data={
+        'chemist_ids': [chemist_id], 'test_name': 'Test',
+    })
+    client.get('/auth/logout')
+    _login(client, 'chemist')
+    with app.app_context():
+        assignment = SampleAssignment.query.first()
+    client.post(f'/samples/assignment/{assignment.id}/report', data={
+        'report_text': 'Results.', 'report_file': _report_file(),
+    }, content_type='multipart/form-data')
+    client.get('/auth/logout')
+    _login(client, 'officer')
+    client.post(f'/samples/assignment/{assignment.id}/preliminary-review', data={
+        'action': 'approved',
+    })
+    client.get('/auth/logout')
+    _login(client, 'senior')
+    client.post(f'/samples/assignment/{assignment.id}/review', data={
+        'action': 'returned',
+        'return_reasons': ['Not a configured reason'],
+    })
+    with app.app_context():
+        a = db.session.get(SampleAssignment, assignment.id)
+        assert a.status == AssignmentStatus.UNDER_TECHNICAL_REVIEW
+
+
+def test_deputy_and_hod_return_with_prebuilt_reasons(app, client):
+    officer_id, sc_id, chemist_id, deputy_id, hod_id = _setup_users(app)
+    sample_id, _ = _advance_to_deputy_review(app, client, chemist_id)
+
+    # Deputy returns with pre-built reasons only (no free text)
+    _login(client, 'deputy')
+    resp = client.get(f'/samples/{sample_id}/deputy-review')
+    assert b'Transcription error' in resp.data
+    resp = client.post(f'/samples/{sample_id}/deputy-review', data={
+        'action': 'returned',
+        'return_reasons': ['Transcription error'],
+    }, follow_redirects=True)
+    assert b'returned to Senior Chemist' in resp.data
+    with app.app_context():
+        sample = db.session.get(Sample, sample_id)
+        assert sample.status == SampleStatus.DEPUTY_RETURNED
+        assert sample.deputy_review_comments == 'Reasons: Transcription error'
+    client.get('/auth/logout')
+
+    # Senior Chemist resubmits, Deputy approves, prepares certificate
+    _login(client, 'senior')
+    client.post(f'/samples/{sample_id}/resubmit-to-deputy')
+    client.get('/auth/logout')
+    _login(client, 'deputy')
+    client.post(f'/samples/{sample_id}/deputy-review', data={'action': 'approved'})
+    client.post(f'/samples/{sample_id}/prepare-certificate', data={
+        'certificate_text': 'COA text',
+    })
+    client.get('/auth/logout')
+
+    # HOD returns certificate with reasons + comments
+    _login(client, 'hod')
+    with app.app_context():
+        assert db.session.get(Sample, sample_id).status == SampleStatus.HOD_REVIEW
+    resp = client.get(f'/samples/{sample_id}/hod-review')
+    assert b'Formatting / template not followed' in resp.data
+    resp = client.post(f'/samples/{sample_id}/hod-review', data={
+        'action': 'returned',
+        'return_reasons': ['Formatting / template not followed'],
+        'review_comments': 'Use the new header.',
+    }, follow_redirects=True)
+    assert b'returned to Deputy' in resp.data
+    with app.app_context():
+        sample = db.session.get(Sample, sample_id)
+        assert sample.status == SampleStatus.HOD_RETURNED
+        assert sample.hod_review_comments == (
+            'Reasons: Formatting / template not followed\n\n'
+            'Comments: Use the new header.')
+
+
+def test_hod_workflow_return_accepts_prebuilt_reasons(app, client):
+    officer_id, sc_id, chemist_id, deputy_id, hod_id = _setup_users(app)
+    sample_id, _ = _advance_to_deputy_review(app, client, chemist_id)
+
+    _login(client, 'hod')
+    resp = client.get(f'/samples/{sample_id}')
+    assert b'name="return_reasons"' in resp.data
+
+    # Pre-built reasons alone satisfy the reason requirement
+    resp = client.post(f'/samples/sample/{sample_id}/hod-return', data={
+        'target_stage': 'ACCEPTED',
+        'return_reasons': ['Incomplete results / missing data'],
+        'return_reason': '',
+    }, follow_redirects=True)
+    assert resp.status_code == 200
+    with app.app_context():
+        sample = db.session.get(Sample, sample_id)
+        assert sample.status == SampleStatus.ACCEPTED
+        assert sample.hod_return_reason == 'Reasons: Incomplete results / missing data'
+
+
+def test_hod_workflow_return_still_requires_some_reason(app, client):
+    officer_id, sc_id, chemist_id, deputy_id, hod_id = _setup_users(app)
+    sample_id, _ = _advance_to_deputy_review(app, client, chemist_id)
+
+    _login(client, 'hod')
+    resp = client.post(f'/samples/sample/{sample_id}/hod-return', data={
+        'target_stage': 'ACCEPTED',
+        'return_reason': 'short',
+    }, follow_redirects=True)
+    assert b'select at least one return reason' in resp.data
+    with app.app_context():
+        assert db.session.get(Sample, sample_id).status == SampleStatus.DEPUTY_REVIEW
+
+
+def test_return_reasons_use_admin_dropdown_config_when_present(app, client):
+    from app.models import DropdownConfig
+    officer_id, sc_id, chemist_id, deputy_id, hod_id = _setup_users(app)
+    with app.app_context():
+        db.session.add(DropdownConfig(category='return_reason',
+                                      value='Custom lab reason'))
+        db.session.commit()
+    sample_id, _ = _advance_to_deputy_review(app, client, chemist_id)
+
+    _login(client, 'deputy')
+    resp = client.get(f'/samples/{sample_id}/deputy-review')
+    assert b'Custom lab reason' in resp.data
+    assert b'Calculation error' not in resp.data

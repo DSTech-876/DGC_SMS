@@ -165,6 +165,7 @@
                             </div>
                         </div>
 
+                        {% include 'samples/_return_reasons.html' %}
                         <div class="col-12">
                             {{ form.review_comments.label(class="form-label fw-semibold") }}
                             {{ form.review_comments(class="form-control", rows=4, placeholder="Enter review comments (required for corrections)") }}
@@ -256,12 +257,15 @@ document.addEventListener('DOMContentLoaded', function() {
 
     var actionSelect = document.getElementById('action');
     var returnScopeContainer = document.getElementById('returnScopeContainer');
+    var returnReasonsContainer = document.getElementById('returnReasonsContainer');
     function toggleReturnScope() {
-        if (!returnScopeContainer || !actionSelect) return;
-        if (actionSelect.value === 'returned' || actionSelect.value === 'not_accepted') {
-            returnScopeContainer.classList.remove('d-none');
-        } else {
-            returnScopeContainer.classList.add('d-none');
+        if (!actionSelect) return;
+        var isReturn = actionSelect.value === 'returned' || actionSelect.value === 'not_accepted';
+        if (returnScopeContainer) {
+            returnScopeContainer.classList.toggle('d-none', !isReturn);
+        }
+        if (returnReasonsContainer) {
+            returnReasonsContainer.classList.toggle('d-none', !isReturn);
         }
     }
     if (actionSelect) {
