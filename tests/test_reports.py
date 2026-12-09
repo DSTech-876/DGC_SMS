@@ -1564,3 +1564,88 @@ def test_classify_return_comment_uses_structured_reasons_without_keyword_false_p
     assert _classify_return_comment('Reasons: Other (see comments)') == set()
     # Legacy free text still keyword-matched
     assert 'Incomplete fields' in _classify_return_comment('Incomplete fields in the form')
+
+
+def test_classify_return_comment_maps_failed_checklist_items():
+    import json
+    from app.main.routes import _classify_return_comment, _checklist_failure_texts
+
+    checklist = json.dumps({
+        'chk_entries_signed': 'no',
+        'chk_writing_legible': 'no',
+        'chk_pages_numbered': 'yes',
+    })
+    # Checklist-only returns (no comments) are no longer uncounted
+    assert _classify_return_comment(None, checklist) == {'Incomplete fields'}
+    # Stored keys resolve to the form's human labels for the summary text
+    assert _checklist_failure_texts(checklist) == [
+        'entries signed/initialed by analyst', 'writing clear and legible']
+    # Unmapped keys fall back to keyword matching on the key itself
+    assert _classify_return_comment(None, json.dumps({'calculation check': 'no'})) == {
+        'Missing/incorrect calculations'}
+
+
+def test_qa_first_submission_outcome_requires_every_assignment_approved():
+    from app.main.routes import _qa_first_submission_outcome as outcome
+
+    approved = {'approved': 1, 'returned': 0}
+    returned = {'approved': 0, 'returned': 1}
+
+    assert outcome([1, 2], {1: approved, 2: approved}) == 'accepted_first'
+    # One approved, one never reviewed → still awaiting review
+    assert outcome([1, 2], {1: approved}) == 'pending'
+    assert outcome([1, 2], {}) == 'pending'
+    assert outcome([], {}) == 'pending'
+    # Return/rejection precedence is preserved regardless of order
+    assert outcome([1, 2], {1: approved, 2: returned}) == 'returned'
+    assert outcome([1, 2], {2: returned}) == 'returned'
+
+
+def test_qa_analyst_breakdown_sample_unit_pending_until_all_assignments_approved(app):
+    from app.models import AssignmentStatus, ReviewHistory
+    from app.main.routes import _qa_analyst_breakdown
+
+    with app.app_context():
+        admin = _create_user(Role.ADMIN, username='admin_partial')
+        chemist = _create_user(Role.CHEMIST, Branch.PHARMACEUTICAL, username='chemist_partial')
+        reviewer = _create_user(Role.OFFICER, username='reviewer_partial')
+        sample = Sample(
+            lab_number='PARTIAL-1', sample_name='PARTIAL-1', sample_type=Branch.PHARMACEUTICAL,
+            date_received=date(2026, 4, 1), uploaded_by=admin.id, status=SampleStatus.REGISTERED,
+        )
+        db.session.add(sample)
+        db.session.flush()
+        ids = []
+        for test_name in ('Assay', 'Dissolution'):
+            asgn = SampleAssignment(
+                sample_id=sample.id, chemist_id=chemist.id, assigned_by=admin.id,
+                test_name=test_name, assigned_date=datetime(2026, 4, 2, tzinfo=timezone.utc),
+                status=AssignmentStatus.REPORT_SUBMITTED,
+            )
+            db.session.add(asgn)
+            db.session.flush()
+            ids.append(asgn.id)
+        db.session.add(ReviewHistory(
+            sample_id=sample.id, assignment_id=ids[0], review_type='preliminary',
+            review_number=1, action='approved', reviewer_id=reviewer.id,
+            reviewed_at=datetime(2026, 4, 5, tzinfo=timezone.utc),
+        ))
+        db.session.commit()
+
+        assignments = SampleAssignment.query.filter(SampleAssignment.id.in_(ids)).all()
+
+        row = next(iter(_qa_analyst_breakdown(assignments, 'sample').values()))
+        assert (row['accepted_first'], row['returned'], row['pending_review']) == (0, 0, 1)
+
+        row = next(iter(_qa_analyst_breakdown(assignments, 'test').values()))
+        assert (row['accepted_first'], row['returned'], row['pending_review']) == (1, 0, 1)
+
+        # Approving the second assignment completes the sample
+        db.session.add(ReviewHistory(
+            sample_id=sample.id, assignment_id=ids[1], review_type='preliminary',
+            review_number=1, action='approved', reviewer_id=reviewer.id,
+            reviewed_at=datetime(2026, 4, 6, tzinfo=timezone.utc),
+        ))
+        db.session.commit()
+        row = next(iter(_qa_analyst_breakdown(assignments, 'sample').values()))
+        assert (row['accepted_first'], row['returned'], row['pending_review']) == (1, 0, 0)
