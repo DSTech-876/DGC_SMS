@@ -1585,6 +1585,43 @@ def test_classify_return_comment_maps_failed_checklist_items():
         'Missing/incorrect calculations'}
 
 
+def test_qa_return_reason_summary_maps_checklist_only_returns(app):
+    import json
+    from app.models import ReviewHistory
+    from app.main.routes import _qa_return_reason_summary
+
+    ids = _setup_qa_outcome_data(app)
+    with app.app_context():
+        reviewer = User.query.filter_by(username='reviewer_out').first()
+        chemist = User.query.filter_by(username='chemist_out').first()
+        pending = db.session.get(SampleAssignment, ids[2])
+        # Checklist-only return: no comments, two mapped items + one
+        # label ("Date of entry recorded") that keyword matching would
+        # otherwise misfile under "Data transcription errors".
+        db.session.add(ReviewHistory(
+            sample_id=pending.sample_id, assignment_id=pending.id,
+            review_type='preliminary', review_number=1, action='returned',
+            reviewer_id=reviewer.id,
+            reviewed_at=datetime(2026, 4, 6, tzinfo=timezone.utc),
+            checklist_data=json.dumps({
+                'chk_entries_signed': 'no',
+                'chk_date_recorded': 'no',
+                'chk_writing_legible': 'yes',
+            }),
+        ))
+        db.session.commit()
+
+        summary = _qa_return_reason_summary(chemist.id, [pending.id])
+        assert summary == 'Incomplete fields'
+        assert 'Data transcription errors' not in summary
+        assert 'Missing signature/sign-off' not in summary
+
+        # Combined with the structured-reason return it is still listed once
+        combined = _qa_return_reason_summary(chemist.id, ids)
+        assert 'Incorrect or missing units' in combined
+        assert combined.count('Incomplete fields') == 1
+
+
 def test_qa_first_submission_outcome_requires_every_assignment_approved():
     from app.main.routes import _qa_first_submission_outcome as outcome
 
