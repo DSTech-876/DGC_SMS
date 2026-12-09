@@ -216,6 +216,25 @@ def _checklist_failure_texts(checklist_data):
     ]
 
 
+def _checklist_category_labels(checklist_data):
+    """Split failed checklist items into (mapped_labels, unmapped_texts).
+
+    Keys present in CHECKLIST_CATEGORY_MAP yield their dashboard category
+    (None entries are dropped); unknown keys yield their normalized label
+    for keyword matching by the caller.
+    """
+    labels = set()
+    unmapped = []
+    for key in _checklist_failed_keys(checklist_data):
+        if key in CHECKLIST_CATEGORY_MAP:
+            mapped = CHECKLIST_CATEGORY_MAP[key]
+            if mapped:
+                labels.add(mapped)
+        else:
+            unmapped.append(_normalize_comment_text(_checklist_item_label(key)))
+    return labels, unmapped
+
+
 def _classify_return_comment(comments, checklist_data=None, categories=None):
     """Return the set of category labels that a return comment falls into.
 
@@ -238,13 +257,9 @@ def _classify_return_comment(comments, checklist_data=None, categories=None):
             keyword_texts.append(key)
     if free_text:
         keyword_texts.append(_normalize_comment_text(free_text))
-    for key in _checklist_failed_keys(checklist_data):
-        if key in CHECKLIST_CATEGORY_MAP:
-            mapped = CHECKLIST_CATEGORY_MAP[key]
-            if mapped:
-                labels.add(mapped)
-        else:
-            keyword_texts.append(_normalize_comment_text(_checklist_item_label(key)))
+    checklist_labels, unmapped_checklist = _checklist_category_labels(checklist_data)
+    labels.update(checklist_labels)
+    keyword_texts.extend(unmapped_checklist)
     combined = ' '.join(keyword_texts)
     if combined:
         for keywords, label in categories:
@@ -3802,9 +3817,10 @@ def _qa_return_reason_summary(analyst_id, assignment_ids):
     Reads preliminary ReviewHistory rows for the given assignment IDs whose
     action is 'returned' or 'not_accepted' (the same events counted in the
     "Returned for Correction" column).  Structured pre-built reasons are
-    listed verbatim; legacy free-text comments and failed checklist items
-    are grouped into standard QA categories by keyword.  Returns an empty
-    string when no return events exist.
+    listed verbatim; failed checklist items are mapped via
+    CHECKLIST_CATEGORY_MAP, and legacy free-text comments (plus unmapped
+    checklist keys) are grouped into standard QA categories by keyword.
+    Returns an empty string when no return events exist.
     """
     if not assignment_ids:
         return ''
@@ -3852,7 +3868,15 @@ def _qa_return_reason_summary(analyst_id, assignment_ids):
         keyword_texts = []
         if free_text:
             keyword_texts.append(_normalize_comment_text(free_text))
-        keyword_texts.extend(_checklist_failure_texts(checklist_data))
+        # Failed checklist items use the shared key→category mapping so
+        # checklist-only returns are classified consistently with the
+        # dashboard breakdown; only unmapped keys fall back to keywords.
+        checklist_labels, unmapped_checklist = _checklist_category_labels(checklist_data)
+        if checklist_labels or unmapped_checklist:
+            has_text = True
+        for label in sorted(checklist_labels):
+            add(label)
+        keyword_texts.extend(unmapped_checklist)
         combined = ' '.join(keyword_texts)
         if combined:
             has_text = True
