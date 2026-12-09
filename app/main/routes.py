@@ -82,29 +82,6 @@ PRELIM_COMMENT_CATEGORIES = [
     (['reference', 'standard', 'spec', 'limit', 'criteria'],    'Incorrect reference/specification'),
 ]
 
-# Explicit mapping from the pre-built return reasons (see
-# app.forms.DEFAULT_RETURN_REASONS) to a dashboard category.  Reviews that
-# recorded structured reasons are classified from this table instead of by
-# keyword matching, which otherwise mis-fires on the reason wording itself
-# (e.g. "Incorrect or missing units" also matching "Incomplete fields").
-# Reasons not listed here (custom admin reasons, "Other") fall back to
-# keyword matching on their own text.
-RETURN_REASON_CATEGORY_MAP = {
-    'calculation error': 'Missing/incorrect calculations',
-    'incorrect or missing units': 'Incorrect units',
-    'transcription error': 'Typographical errors',
-    'incomplete results / missing data': 'Incomplete fields',
-    'missing or incorrect sample identification': 'Incomplete fields',
-    'missing signature or date': 'Incomplete fields',
-    'raw data / printouts not attached': 'Incomplete fields',
-    'incorrect method or reference cited': 'Incorrect reference/specification',
-    'results outside acceptance criteria not addressed': 'Incorrect reference/specification',
-    'other (see comments)': None,
-}
-
-# Preliminary review outcomes that send a report back to the analyst.
-PRELIM_RETURN_ACTIONS = ('returned', 'not_accepted')
-
 import re as _re
 
 # Matches a run of whitespace (regular space, tabs, newlines, and the
@@ -129,73 +106,6 @@ def _any_keyword_in_text(keywords, combined):
     which would otherwise miss those legitimate variations.
     """
     return any(kw in combined for kw in keywords)
-
-
-def _split_return_comments(text):
-    """Split a stored review comment into (structured_reasons, free_text).
-
-    Reverses app.forms.compose_return_comments: comments saved as
-    ``Reasons: A; B\\n\\nComments: ...`` yield ``(['A', 'B'], '...')``.
-    Legacy free-text comments yield ``([], text)``.
-    """
-    text = (text or '').strip()
-    if not text.startswith('Reasons:'):
-        return [], text
-    body = text[len('Reasons:'):]
-    free_text = ''
-    marker = '\n\nComments:'
-    if marker in body:
-        body, free_text = body.split(marker, 1)
-    reasons = [r.strip() for r in body.split(';') if r.strip()]
-    return reasons, free_text.strip()
-
-
-def _checklist_failure_texts(checklist_data):
-    """Return normalized labels of failed items from a checklist JSON blob."""
-    if not checklist_data:
-        return []
-    import json as _json
-    try:
-        obj = _json.loads(checklist_data)
-    except (ValueError, TypeError):
-        return []
-    if not isinstance(obj, dict):
-        return []
-    texts = []
-    for label, val in obj.items():
-        if val is False or val in ('no', 'fail', 'failed'):
-            texts.append(_normalize_comment_text(label))
-    return texts
-
-
-def _classify_return_comment(comments, checklist_data=None, categories=None):
-    """Return the set of category labels that a return comment falls into.
-
-    Structured reasons are mapped via RETURN_REASON_CATEGORY_MAP; anything
-    without a mapping (custom reasons, free text, failed checklist items) is
-    keyword-matched against ``categories`` (default PRELIM_COMMENT_CATEGORIES).
-    """
-    categories = categories or PRELIM_COMMENT_CATEGORIES
-    reasons, free_text = _split_return_comments(comments)
-    labels = set()
-    keyword_texts = []
-    for reason in reasons:
-        key = _normalize_comment_text(reason)
-        if key in RETURN_REASON_CATEGORY_MAP:
-            mapped = RETURN_REASON_CATEGORY_MAP[key]
-            if mapped:
-                labels.add(mapped)
-        else:
-            keyword_texts.append(key)
-    if free_text:
-        keyword_texts.append(_normalize_comment_text(free_text))
-    keyword_texts.extend(_checklist_failure_texts(checklist_data))
-    combined = ' '.join(keyword_texts)
-    if combined:
-        for keywords, label in categories:
-            if _any_keyword_in_text(keywords, combined):
-                labels.add(label)
-    return labels
 
 
 def _prefetch_tat_non_working_days(samples):
@@ -1498,13 +1408,15 @@ def _resubmission_type_breakdown_for_assignments(assignment_ids):
     return result
 
 
-def _preliminary_review_outcomes_for_assignments(assignment_ids):
-    """Return {assignment_id: {'approved': n, 'returned': n}} from ReviewHistory.
+def _preliminary_return_counts_for_assignments(assignment_ids):
+    """Return a dict of {assignment_id: return_count} for the given assignments.
 
-    ``returned`` counts both 'returned' and 'not_accepted' preliminary
-    outcomes, since either sends the report back to the analyst and neither
-    is an acceptance on first submission.  Assignments with no preliminary
-    review rows are absent from the result (still awaiting review).
+    Counts distinct ReviewHistory rows with review_type='preliminary' and
+    action='returned'.  Uses the authoritative return-event
+    records rather than DocumentVersion resubmissions so that:
+      - samples currently in a returned state (not yet resubmitted) are included;
+      - the same event is never counted twice regardless of how many report rows
+        reference the same assignment.
     """
     if not assignment_ids:
         return {}
@@ -1512,42 +1424,17 @@ def _preliminary_review_outcomes_for_assignments(assignment_ids):
     rows = (
         db.session.query(
             ReviewHistory.assignment_id,
-            ReviewHistory.action,
             func.count(ReviewHistory.id),
         )
         .filter(
             ReviewHistory.assignment_id.in_(assignment_ids),
             ReviewHistory.review_type == 'preliminary',
-            ReviewHistory.action.in_(['approved', *PRELIM_RETURN_ACTIONS]),
+            ReviewHistory.action == 'returned',
         )
-        .group_by(ReviewHistory.assignment_id, ReviewHistory.action)
+        .group_by(ReviewHistory.assignment_id)
         .all()
     )
-    result = {}
-    for aid, action, cnt in rows:
-        entry = result.setdefault(aid, {'approved': 0, 'returned': 0})
-        entry['approved' if action == 'approved' else 'returned'] += cnt
-    return result
-
-
-def _qa_first_submission_outcome(assignment_ids, outcomes):
-    """Classify a sample/test as 'returned', 'accepted_first' or 'pending'.
-
-    A unit is returned if any of its assignments has a preliminary
-    return/not-accepted event, accepted-first if none were returned and at
-    least one preliminary approval exists, otherwise pending (no preliminary
-    review recorded yet).
-    """
-    approved = False
-    for aid in assignment_ids:
-        o = outcomes.get(aid)
-        if not o:
-            continue
-        if o['returned'] > 0:
-            return 'returned'
-        if o['approved'] > 0:
-            approved = True
-    return 'accepted_first' if approved else 'pending'
+    return {aid: cnt for aid, cnt in rows}
 
 
 @main_bp.route('/kpi/report')
@@ -3741,14 +3628,12 @@ def _qa_reviewer_stats(assignment_ids):
 
 
 def _qa_return_reason_summary(analyst_id, assignment_ids):
-    """Return a concise text summary of preliminary return reasons.
+    """Return a concise text summary of return reasons for an analyst.
 
-    Reads preliminary ReviewHistory rows for the given assignment IDs whose
-    action is 'returned' or 'not_accepted' (the same events counted in the
-    "Returned for Correction" column).  Structured pre-built reasons are
-    listed verbatim; legacy free-text comments and failed checklist items
-    are grouped into standard QA categories by keyword.  Returns an empty
-    string when no return events exist.
+    Reads ReviewHistory rows for the given assignment IDs where the action is
+    'returned'.  Groups comment keywords into standard QA categories and
+    returns a comma-separated summary string.  If no comments are found,
+    returns an empty string.
     """
     if not assignment_ids:
         return ''
@@ -3756,14 +3641,35 @@ def _qa_return_reason_summary(analyst_id, assignment_ids):
         ReviewHistory.query
         .filter(
             ReviewHistory.assignment_id.in_(assignment_ids),
-            ReviewHistory.review_type == 'preliminary',
-            ReviewHistory.action.in_(PRELIM_RETURN_ACTIONS),
+            ReviewHistory.action == 'returned',
         )
         .with_entities(ReviewHistory.comments, ReviewHistory.checklist_data)
         .all()
     )
-    if not rows:
+
+    # Collect all comment text (both free-text comments and checklist JSON)
+    import json as _json
+    raw_texts = []
+    for comments, checklist_data in rows:
+        if comments:
+            raw_texts.append(_normalize_comment_text(comments))
+        if checklist_data:
+            try:
+                obj = _json.loads(checklist_data)
+                # Checklist is typically {label: bool/str}; collect failed item labels
+                if isinstance(obj, dict):
+                    for label, val in obj.items():
+                        if val is False or val == 'no' or val == 'fail' or val == 'failed':
+                            raw_texts.append(_normalize_comment_text(label))
+                        elif isinstance(val, str) and val.strip():
+                            raw_texts.append(_normalize_comment_text(val))
+            except (ValueError, TypeError):
+                pass
+
+    if not raw_texts:
         return ''
+
+    combined = ' '.join(raw_texts)
 
     # Keyword → category mapping (order matters: first match wins per keyword)
     keyword_categories = [
@@ -3779,33 +3685,10 @@ def _qa_return_reason_summary(analyst_id, assignment_ids):
     ]
 
     found = []
-    seen = set()
-    has_text = False
-
-    def add(label):
-        if label not in seen:
-            seen.add(label)
+    for keywords, label in keyword_categories:
+        if _any_keyword_in_text(keywords, combined):
             found.append(label)
 
-    for comments, checklist_data in rows:
-        reasons, free_text = _split_return_comments(comments)
-        for reason in reasons:
-            has_text = True
-            if _normalize_comment_text(reason) != 'other (see comments)':
-                add(reason)
-        keyword_texts = []
-        if free_text:
-            keyword_texts.append(_normalize_comment_text(free_text))
-        keyword_texts.extend(_checklist_failure_texts(checklist_data))
-        combined = ' '.join(keyword_texts)
-        if combined:
-            has_text = True
-            for keywords, label in keyword_categories:
-                if _any_keyword_in_text(keywords, combined):
-                    add(label)
-
-    if not has_text:
-        return ''
     return '; '.join(found) if found else 'See review comments'
 
 
@@ -3843,7 +3726,7 @@ def _prelim_comment_category_breakdown(assignment_ids):
         .filter(
             ReviewHistory.assignment_id.in_(assignment_ids),
             ReviewHistory.review_type == 'preliminary',
-            ReviewHistory.action.in_(PRELIM_RETURN_ACTIONS),
+            ReviewHistory.action.in_(['returned', 'not_accepted']),
         )
         .with_entities(
             ReviewHistory.id,
@@ -3865,10 +3748,29 @@ def _prelim_comment_category_breakdown(assignment_ids):
         ).all()
         asgn_map = {a.id: a for a in asgns}
 
+    import json as _json
+
     # Accumulate drill-down records per category label
     cat_reviews = {lbl: [] for _, lbl in PRELIM_COMMENT_CATEGORIES}
 
     for row in rows:
+        raw_texts = []
+        if row.comments:
+            raw_texts.append(_normalize_comment_text(row.comments))
+        if row.checklist_data:
+            try:
+                obj = _json.loads(row.checklist_data)
+                if isinstance(obj, dict):
+                    for label, val in obj.items():
+                        if val is False or val in ('no', 'fail', 'failed'):
+                            raw_texts.append(_normalize_comment_text(label))
+                        elif isinstance(val, str) and val.strip():
+                            raw_texts.append(_normalize_comment_text(val))
+            except (ValueError, TypeError):
+                pass
+
+        combined = ' '.join(raw_texts)
+
         asgn = asgn_map.get(row.assignment_id)
         if asgn:
             sample = asgn.sample
@@ -3891,8 +3793,9 @@ def _prelim_comment_category_breakdown(assignment_ids):
             ),
         }
 
-        for lbl in _classify_return_comment(row.comments, row.checklist_data):
-            cat_reviews[lbl].append(detail)
+        for keywords, lbl in PRELIM_COMMENT_CATEGORIES:
+            if _any_keyword_in_text(keywords, combined):
+                cat_reviews[lbl].append(detail)
 
     total = sum(len(v) for v in cat_reviews.values())
 
@@ -4118,55 +4021,6 @@ def _qa_preliminary_analyst_stats(assignments):
     return result
 
 
-def _qa_analyst_breakdown(assignments, count_by):
-    """Build per-analyst QA rows (keyed by chemist_id) for the given assignments.
-
-    Each row has: id, name, food, tox, pharm, accepted_first, returned,
-    pending_review, assignment_ids, return_reasons.  When ``count_by`` is
-    'sample' each unique sample per analyst is one unit; otherwise each test
-    assignment is one unit.  Outcomes come from preliminary ReviewHistory:
-    any 'returned'/'not_accepted' event marks the unit returned, an
-    'approved' event with no returns marks it accepted on first submission,
-    and units with no preliminary review yet are reported as pending rather
-    than being counted as accepted.
-    """
-    outcomes = _preliminary_review_outcomes_for_assignments([a.id for a in assignments])
-
-    analyst_data = {}
-    for a in assignments:
-        cid = a.chemist_id
-        if cid not in analyst_data:
-            analyst_data[cid] = {
-                'id': cid,
-                'name': a.chemist.full_name if a.chemist else 'Unknown',
-                'food': 0,
-                'tox': 0,
-                'pharm': 0,
-                'accepted_first': 0,
-                'returned': 0,
-                'pending_review': 0,
-                'assignment_ids': [],
-                '_units': {},
-            }
-        entry = analyst_data[cid]
-        entry['assignment_ids'].append(a.id)
-        unit_key = a.sample_id if count_by == 'sample' else a.id
-        unit = entry['_units'].setdefault(unit_key, {'sample': a.sample, 'assignment_ids': []})
-        unit['assignment_ids'].append(a.id)
-
-    for entry in analyst_data.values():
-        for unit in entry['_units'].values():
-            cat = _qa_branch_category(unit['sample'].sample_type) if unit['sample'] else None
-            if cat:
-                entry[cat] += 1
-            outcome = _qa_first_submission_outcome(unit['assignment_ids'], outcomes)
-            entry['pending_review' if outcome == 'pending' else outcome] += 1
-        del entry['_units']
-        entry['return_reasons'] = _qa_return_reason_summary(entry['id'], entry['assignment_ids'])
-
-    return analyst_data
-
-
 @main_bp.route('/reports/qa-performance')
 @login_required
 def qa_performance_summary():
@@ -4201,9 +4055,73 @@ def qa_performance_summary():
 
     assignments = q.order_by(SampleAssignment.assigned_date.desc()).all()
     corrected_report = _qa_corrected_sample_report(assignments)
-    all_ids = [a.id for a in assignments]
 
-    analyst_data = _qa_analyst_breakdown(assignments, count_by)
+    # Fetch per-assignment preliminary return counts from ReviewHistory (authoritative source).
+    # Using ReviewHistory.action == 'returned' is more accurate than
+    # counting DocumentVersion resubmissions, because it captures samples that have been
+    # returned but not yet resubmitted by the analyst.
+    all_ids = [a.id for a in assignments]
+    prelim_counts = _preliminary_return_counts_for_assignments(all_ids)
+
+    # Build per-analyst data
+    analyst_data = {}
+    for a in assignments:
+        cid = a.chemist_id
+        if cid not in analyst_data:
+            analyst_data[cid] = {
+                'id': cid,
+                'name': a.chemist.full_name if a.chemist else 'Unknown',
+                'food': 0,
+                'tox': 0,
+                'pharm': 0,
+                'accepted_first': 0,
+                'returned': 0,
+                'assignment_ids': [],
+                '_sample_map': {},  # used only when count_by == 'sample'
+            }
+        entry = analyst_data[cid]
+        entry['assignment_ids'].append(a.id)
+
+        if count_by == 'sample':
+            # Accumulate per-sample data; stats computed after the loop
+            sid = a.sample_id
+            if sid not in entry['_sample_map']:
+                entry['_sample_map'][sid] = {'sample': a.sample, 'assignment_ids': []}
+            entry['_sample_map'][sid]['assignment_ids'].append(a.id)
+        else:
+            # Test-based counting (original behaviour)
+            cat = _qa_branch_category(a.sample.sample_type)
+            if cat:
+                entry[cat] += 1
+            n_prelim = prelim_counts.get(a.id, 0)
+            if n_prelim == 0:
+                entry['accepted_first'] += 1
+            else:
+                entry['returned'] += 1
+
+    # For sample-based counting, roll up the per-sample stats into analyst totals
+    if count_by == 'sample':
+        for entry in analyst_data.values():
+            for sdata in entry['_sample_map'].values():
+                cat = _qa_branch_category(sdata['sample'].sample_type)
+                if cat:
+                    entry[cat] += 1
+                any_returned = any(prelim_counts.get(aid, 0) > 0
+                                   for aid in sdata['assignment_ids'])
+                if any_returned:
+                    entry['returned'] += 1
+                else:
+                    entry['accepted_first'] += 1
+            del entry['_sample_map']
+    else:
+        for entry in analyst_data.values():
+            del entry['_sample_map']
+
+    # Compute return reason summary per analyst
+    for entry in analyst_data.values():
+        entry['return_reasons'] = _qa_return_reason_summary(
+            entry['id'], entry['assignment_ids']
+        )
 
     # Populate preliminary review drill-down records for each analyst
     _qa_analyst_prelim_review_details(analyst_data)
@@ -4224,7 +4142,6 @@ def qa_performance_summary():
         'pharm': sum(a['pharm'] for a in analyst_list),
         'accepted_first': sum(a['accepted_first'] for a in analyst_list),
         'returned': sum(a['returned'] for a in analyst_list),
-        'pending_review': sum(a['pending_review'] for a in analyst_list),
     }
 
     # Preliminary reviewer statistics
@@ -4280,7 +4197,56 @@ def qa_performance_download():
     corrected_report = _qa_corrected_sample_report(assignments)
 
     all_ids = [a.id for a in assignments]
-    analyst_data = _qa_analyst_breakdown(assignments, count_by)
+    prelim_counts = _preliminary_return_counts_for_assignments(all_ids)
+
+    analyst_data = {}
+    for a in assignments:
+        cid = a.chemist_id
+        if cid not in analyst_data:
+            analyst_data[cid] = {
+                'name': a.chemist.full_name if a.chemist else 'Unknown',
+                'food': 0, 'tox': 0, 'pharm': 0,
+                'accepted_first': 0, 'returned': 0,
+                'assignment_ids': [],
+                '_sample_map': {},
+            }
+        entry = analyst_data[cid]
+        entry['assignment_ids'].append(a.id)
+
+        if count_by == 'sample':
+            sid = a.sample_id
+            if sid not in entry['_sample_map']:
+                entry['_sample_map'][sid] = {'sample': a.sample, 'assignment_ids': []}
+            entry['_sample_map'][sid]['assignment_ids'].append(a.id)
+        else:
+            cat = _qa_branch_category(a.sample.sample_type)
+            if cat:
+                entry[cat] += 1
+            n_prelim = prelim_counts.get(a.id, 0)
+            if n_prelim == 0:
+                entry['accepted_first'] += 1
+            else:
+                entry['returned'] += 1
+
+    if count_by == 'sample':
+        for entry in analyst_data.values():
+            for sdata in entry['_sample_map'].values():
+                cat = _qa_branch_category(sdata['sample'].sample_type)
+                if cat:
+                    entry[cat] += 1
+                any_returned = any(prelim_counts.get(aid, 0) > 0
+                                   for aid in sdata['assignment_ids'])
+                if any_returned:
+                    entry['returned'] += 1
+                else:
+                    entry['accepted_first'] += 1
+            del entry['_sample_map']
+    else:
+        for entry in analyst_data.values():
+            del entry['_sample_map']
+
+    for entry in analyst_data.values():
+        entry['return_reasons'] = _qa_return_reason_summary(None, entry['assignment_ids'])
 
     rows = sorted(analyst_data.values(), key=lambda x: x['name'].lower())
 
@@ -4360,18 +4326,16 @@ def qa_performance_download():
     if not corrected_report['exclusions'] and not corrected_report['quality_issues']:
         writer.writerow(['not determinable from available records', '', '', 'None flagged', 'No duplicate, conflicting, incomplete, or ambiguous records detected by report rules'])
     writer.writerow([])
-    writer.writerow(['Legacy Analyst Summary (Preliminary Review outcomes from ReviewHistory; Returned includes Not Accepted)'])
+    writer.writerow(['Legacy Analyst Summary (recalculated with Preliminary Review returns from ReviewHistory only)'])
     writer.writerow([
         'Analyst', 'Food', 'Tox', 'Pharm',
         'Accepted on First Submission', 'Returned for Correction',
-        'Awaiting Preliminary Review',
         'Comments / Summary of Reasons for Returned Report',
     ])
     for row in rows:
         writer.writerow([
             row['name'], row['food'], row['tox'], row['pharm'],
-            row['accepted_first'], row['returned'], row['pending_review'],
-            row['return_reasons'],
+            row['accepted_first'], row['returned'], row['return_reasons'],
         ])
     # Totals row
     writer.writerow([
@@ -4381,7 +4345,6 @@ def qa_performance_download():
         sum(r['pharm'] for r in rows),
         sum(r['accepted_first'] for r in rows),
         sum(r['returned'] for r in rows),
-        sum(r['pending_review'] for r in rows),
         '',
     ])
 
