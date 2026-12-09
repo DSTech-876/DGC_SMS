@@ -4224,6 +4224,7 @@ def hod_workflow_return(sample_id):
             'new_status': target_status.value,
             'returned_by': current_user.full_name,
             'reason': reason,
+            'return_reasons': selected_reasons or None,
         }),
         performed_by=current_user.id,
         human_description=human_desc,
