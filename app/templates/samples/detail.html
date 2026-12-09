@@ -1364,7 +1364,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 </h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
             </div>
-            <form method="POST" action="{{ url_for('samples.hod_workflow_return', sample_id=sample.id) }}">
+            <form method="POST" action="{{ url_for('samples.hod_workflow_return', sample_id=sample.id) }}"
+                  id="hodReturnForm"
+                  onsubmit="var f=this; var anyReason=f.querySelectorAll('.hod-return-reason:checked').length>0; var txt=f.return_reason.value.trim(); if(!anyReason && txt.length<10){alert('Please select at least one return reason or provide a detailed reason (minimum 10 characters).'); return false;} return true;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <div class="modal-body">
                     <p class="mb-2"><strong>Current Stage:</strong>
@@ -1394,11 +1396,24 @@ document.addEventListener('DOMContentLoaded', function() {
                     </div>
 
                     <div class="mb-3">
-                        <label for="hodReturnReason" class="form-label fw-semibold">Reason <span class="text-danger">*</span></label>
+                        <label class="form-label fw-semibold mb-1">Return Reasons
+                            <span class="text-muted small fw-normal">(select all that apply)</span></label>
+                        <div class="border rounded p-2" style="background: var(--bs-tertiary-bg); max-height: 220px; overflow-y: auto;">
+                            {% for value, label in return_reason_choices %}
+                            <div class="form-check">
+                                <input class="form-check-input hod-return-reason" type="checkbox"
+                                       name="return_reasons" value="{{ value }}" id="hodReturnReason{{ loop.index }}">
+                                <label class="form-check-label" for="hodReturnReason{{ loop.index }}">{{ label }}</label>
+                            </div>
+                            {% endfor %}
+                        </div>
+                    </div>
+
+                    <div class="mb-3">
+                        <label for="hodReturnReason" class="form-label fw-semibold">Additional Details</label>
                         <textarea name="return_reason" id="hodReturnReason" class="form-control" rows="4"
-                                  placeholder="Please provide a detailed reason for returning this report (minimum 10 characters)…"
-                                  minlength="10" required></textarea>
-                        <div class="form-text">Minimum 10 characters required.</div>
+                                  placeholder="Provide additional details (required if no reason is selected above; minimum 10 characters)…"></textarea>
+                        <div class="form-text">Select at least one reason above or enter a detailed reason here.</div>
                     </div>
                 </div>
                 <div class="modal-footer">

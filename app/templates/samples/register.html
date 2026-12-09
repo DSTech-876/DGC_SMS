@@ -228,12 +228,19 @@
                         {% if form.date_received %}
                         <div class="col-md-4">
                             {{ form.date_received.label(class="form-label fw-semibold") }}
-                            {{ form.date_received(class="form-control", type="date") }}
+                            {{ form.date_received(class="form-control", type="date", id="date_received") }}
                             {% for error in form.date_received.errors %}
+                            <div class="invalid-feedback d-block">{{ error }}</div>
+                            {% endfor %}
+                            {% for error in form.date_mismatch_reason.errors %}
                             <div class="invalid-feedback d-block">{{ error }}</div>
                             {% endfor %}
                         </div>
                         {% endif %}
+
+                        {# Populated by the date-mismatch confirmation pop-up #}
+                        {{ form.date_mismatch_action(class="d-none", id="date_mismatch_action", tabindex="-1") }}
+                        {{ form.date_mismatch_reason(class="d-none", id="date_mismatch_reason", tabindex="-1") }}
 
 
                         <div class="col-12">
@@ -246,11 +253,62 @@
                         </div>
 
                         <div class="col-12 d-flex gap-2 pt-2">
-                            {{ form.submit(class="btn btn-primary") }}
+                            {{ form.submit(class="btn btn-primary", id="register_submit_btn") }}
                             <a href="{{ url_for('samples.sample_list') }}" class="btn btn-outline-secondary">Cancel</a>
                         </div>
                     </div>
                 </form>
+            </div>
+        </div>
+    </div>
+</div>
+
+{# ── Date-received vs registration-date confirmation pop-up ── #}
+<div class="modal fade" id="dateMismatchModal" tabindex="-1" aria-labelledby="dateMismatchModalLabel"
+     aria-hidden="true" data-bs-backdrop="static" data-bs-keyboard="false">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content">
+            <div class="modal-header bg-warning">
+                <h5 class="modal-title" id="dateMismatchModalLabel">
+                    <i class="bi bi-exclamation-triangle me-2"></i>Date Received Differs From Registration Date
+                </h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p class="mb-2">
+                    The <strong>Date Received</strong> you entered
+                    (<span id="dm_entered_date" class="fw-semibold"></span>) is different from today's
+                    registration date (<span id="dm_today_date" class="fw-semibold"></span>).
+                </p>
+                <p class="mb-3">Do you want to proceed with registering the sample using the date entered?</p>
+
+                <div id="dm_choice_buttons" class="d-flex gap-2 mb-3">
+                    <button type="button" class="btn btn-primary" id="dm_yes_btn">
+                        <i class="bi bi-check-lg me-1"></i>Yes, proceed
+                    </button>
+                    <button type="button" class="btn btn-outline-secondary" id="dm_no_btn">
+                        <i class="bi bi-calendar-event me-1"></i>No, request back-date
+                    </button>
+                </div>
+
+                <div id="dm_reason_block" class="d-none">
+                    <div class="alert alert-info py-2 small mb-2" id="dm_backdate_note">
+                        <i class="bi bi-info-circle me-1"></i>
+                        The sample will be registered with today's date received and a
+                        <strong>back-date request</strong> to the entered date will be submitted for HOD / Deputy approval.
+                    </div>
+                    <label for="dm_reason_input" class="form-label fw-semibold" id="dm_reason_label">
+                        Reason <span class="text-danger">*</span>
+                    </label>
+                    <textarea class="form-control" id="dm_reason_input" rows="3" maxlength="1000"></textarea>
+                    <div class="invalid-feedback" id="dm_reason_error">A reason is required.</div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary d-none" id="dm_confirm_btn">
+                    <i class="bi bi-check2-circle me-1"></i>Confirm &amp; Register
+                </button>
             </div>
         </div>
     </div>
@@ -265,6 +323,103 @@ document.addEventListener('DOMContentLoaded', function() {
         const url = new URL(window.location.href);
         url.searchParams.set('type', sampleTypeSelect.value);
         window.location.assign(url.toString());
+    });
+
+    // ── Date received vs registration date check ──
+    const TODAY_ISO = {{ today_iso|tojson }};
+    const form = document.querySelector('form[method="POST"]');
+    const dateInput = document.getElementById('date_received');
+    const actionField = document.getElementById('date_mismatch_action');
+    const reasonField = document.getElementById('date_mismatch_reason');
+    const modalEl = document.getElementById('dateMismatchModal');
+    if (!form || !dateInput || !actionField || !reasonField || !modalEl || typeof bootstrap === 'undefined') {
+        return;
+    }
+    const modal = new bootstrap.Modal(modalEl);
+    const yesBtn = document.getElementById('dm_yes_btn');
+    const noBtn = document.getElementById('dm_no_btn');
+    const confirmBtn = document.getElementById('dm_confirm_btn');
+    const reasonBlock = document.getElementById('dm_reason_block');
+    const reasonInput = document.getElementById('dm_reason_input');
+    const reasonLabel = document.getElementById('dm_reason_label');
+    const reasonError = document.getElementById('dm_reason_error');
+    const backdateNote = document.getElementById('dm_backdate_note');
+    const choiceButtons = document.getElementById('dm_choice_buttons');
+    let confirmed = false;
+    let pendingAction = '';
+
+    function resetModal() {
+        pendingAction = '';
+        reasonInput.value = '';
+        reasonInput.classList.remove('is-invalid');
+        reasonBlock.classList.add('d-none');
+        confirmBtn.classList.add('d-none');
+        choiceButtons.classList.remove('d-none');
+    }
+
+    // Clear any previous decision when the date changes
+    dateInput.addEventListener('change', function() {
+        confirmed = false;
+        actionField.value = '';
+        reasonField.value = '';
+    });
+
+    form.addEventListener('submit', function(ev) {
+        const entered = dateInput.value;
+        if (!entered || entered === TODAY_ISO || confirmed) {
+            if (!entered || entered === TODAY_ISO) {
+                actionField.value = '';
+                reasonField.value = '';
+            }
+            return;
+        }
+        ev.preventDefault();
+        resetModal();
+        document.getElementById('dm_entered_date').textContent = entered;
+        document.getElementById('dm_today_date').textContent = TODAY_ISO;
+        modal.show();
+    });
+
+    function showReason(action) {
+        pendingAction = action;
+        choiceButtons.classList.add('d-none');
+        reasonBlock.classList.remove('d-none');
+        confirmBtn.classList.remove('d-none');
+        if (action === 'proceed') {
+            backdateNote.classList.add('d-none');
+            reasonLabel.innerHTML = 'Reason for the different date received <span class="text-danger">*</span>';
+            reasonInput.placeholder = 'Explain why the date received differs from today\'s registration date…';
+            confirmBtn.innerHTML = '<i class="bi bi-check2-circle me-1"></i>Confirm &amp; Register';
+        } else {
+            backdateNote.classList.remove('d-none');
+            reasonLabel.innerHTML = 'Justification for back-date request <span class="text-danger">*</span>';
+            reasonInput.placeholder = 'Explain why the date received should be back-dated…';
+            confirmBtn.innerHTML = '<i class="bi bi-calendar-event me-1"></i>Register &amp; Request Back-Date';
+        }
+        setTimeout(function() { reasonInput.focus(); }, 150);
+    }
+
+    yesBtn.addEventListener('click', function() { showReason('proceed'); });
+    noBtn.addEventListener('click', function() { showReason('backdate'); });
+
+    confirmBtn.addEventListener('click', function() {
+        const reason = reasonInput.value.trim();
+        if (!reason) {
+            reasonInput.classList.add('is-invalid');
+            reasonError.textContent = pendingAction === 'proceed'
+                ? 'A reason is required to proceed with a different date received.'
+                : 'A justification is required for the back-date request.';
+            return;
+        }
+        actionField.value = pendingAction;
+        reasonField.value = reason;
+        confirmed = true;
+        modal.hide();
+        if (typeof form.requestSubmit === 'function') {
+            form.requestSubmit();
+        } else {
+            form.submit();
+        }
     });
 });
 </script>

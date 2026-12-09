@@ -1,0 +1,29 @@
+{#
+  Pre-built "general" return reasons (multi-select checkboxes).
+  Usage: {% include 'samples/_return_reasons.html' with context %}
+  Expects `form.return_reasons` (MultiCheckboxField).  Wrapped in a
+  container with id="returnReasonsContainer" so page scripts can show/hide
+  it based on the selected action.
+#}
+<div class="col-12 d-none" id="returnReasonsContainer">
+    <label class="form-label fw-semibold mb-1">
+        {{ form.return_reasons.label.text }}
+        <span class="text-muted small fw-normal">(select all that apply)</span>
+    </label>
+    <div class="border rounded p-3" style="background: var(--bs-tertiary-bg);">
+        <div class="row row-cols-1 row-cols-md-2 g-2">
+            {% for subfield in form.return_reasons %}
+            <div class="col">
+                <div class="form-check">
+                    {{ subfield(class="form-check-input") }}
+                    {{ subfield.label(class="form-check-label") }}
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+    {% for error in form.return_reasons.errors %}
+    <div class="invalid-feedback d-block">{{ error }}</div>
+    {% endfor %}
+    <div class="form-text">Selected reasons are recorded with your comments and shown to the analyst.</div>
+</div>
