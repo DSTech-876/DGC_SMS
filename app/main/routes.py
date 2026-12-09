@@ -102,6 +102,25 @@ RETURN_REASON_CATEGORY_MAP = {
     'other (see comments)': None,
 }
 
+# Preliminary checklist items (PreliminaryReviewForm field names) answered
+# "No" map to a dashboard category the same way structured reasons do.
+# Items with no sensible category (None) are ignored.
+CHECKLIST_CATEGORY_MAP = {
+    'chk_original_entry_visible': None,
+    'chk_entries_signed': 'Incomplete fields',
+    'chk_date_recorded': 'Incomplete fields',
+    'chk_conclusions_signed_dated': 'Incomplete fields',
+    'chk_report_signed_dated': 'Incomplete fields',
+    'chk_printouts_attached': 'Incomplete fields',
+    'chk_attachments_labeled': 'Incomplete fields',
+    'chk_analyst_initials': 'Incomplete fields',
+    'chk_templates_completed': 'Incomplete fields',
+    'chk_writing_legible': None,
+    'chk_logbooks_updated': 'Incomplete fields',
+    'chk_toc_updated': 'Incomplete fields',
+    'chk_pages_numbered': 'Incomplete fields',
+}
+
 # Preliminary review outcomes that send a report back to the analyst.
 PRELIM_RETURN_ACTIONS = ('returned', 'not_accepted')
 
@@ -150,8 +169,30 @@ def _split_return_comments(text):
     return reasons, free_text.strip()
 
 
-def _checklist_failure_texts(checklist_data):
-    """Return normalized labels of failed items from a checklist JSON blob."""
+_CHECKLIST_LABELS = None
+
+
+def _checklist_item_label(key):
+    """Resolve a stored checklist key (e.g. ``chk_entries_signed``) to its
+    human-readable form label so keyword matching sees meaningful text.
+    Unknown keys are returned unchanged."""
+    global _CHECKLIST_LABELS
+    if _CHECKLIST_LABELS is None:
+        from app.forms import PreliminaryReviewForm
+        labels = {}
+        for _, fields in PreliminaryReviewForm.CHECKLIST_CATEGORIES:
+            for name in fields:
+                field = getattr(PreliminaryReviewForm, name, None)
+                label = None
+                if field is not None:
+                    label = field.kwargs.get('label') or (field.args[0] if field.args else None)
+                labels[name] = label or name
+        _CHECKLIST_LABELS = labels
+    return _CHECKLIST_LABELS.get(key, key)
+
+
+def _checklist_failed_keys(checklist_data):
+    """Return the keys of checklist items answered "No" in a JSON blob."""
     if not checklist_data:
         return []
     import json as _json
@@ -161,19 +202,27 @@ def _checklist_failure_texts(checklist_data):
         return []
     if not isinstance(obj, dict):
         return []
-    texts = []
-    for label, val in obj.items():
-        if val is False or val in ('no', 'fail', 'failed'):
-            texts.append(_normalize_comment_text(label))
-    return texts
+    return [
+        key for key, val in obj.items()
+        if val is False or val in ('no', 'fail', 'failed')
+    ]
+
+
+def _checklist_failure_texts(checklist_data):
+    """Return normalized labels of failed items from a checklist JSON blob."""
+    return [
+        _normalize_comment_text(_checklist_item_label(key))
+        for key in _checklist_failed_keys(checklist_data)
+    ]
 
 
 def _classify_return_comment(comments, checklist_data=None, categories=None):
     """Return the set of category labels that a return comment falls into.
 
-    Structured reasons are mapped via RETURN_REASON_CATEGORY_MAP; anything
-    without a mapping (custom reasons, free text, failed checklist items) is
-    keyword-matched against ``categories`` (default PRELIM_COMMENT_CATEGORIES).
+    Structured reasons are mapped via RETURN_REASON_CATEGORY_MAP and failed
+    checklist items via CHECKLIST_CATEGORY_MAP; anything without a mapping
+    (custom reasons, free text, unknown checklist keys) is keyword-matched
+    against ``categories`` (default PRELIM_COMMENT_CATEGORIES).
     """
     categories = categories or PRELIM_COMMENT_CATEGORIES
     reasons, free_text = _split_return_comments(comments)
@@ -189,7 +238,13 @@ def _classify_return_comment(comments, checklist_data=None, categories=None):
             keyword_texts.append(key)
     if free_text:
         keyword_texts.append(_normalize_comment_text(free_text))
-    keyword_texts.extend(_checklist_failure_texts(checklist_data))
+    for key in _checklist_failed_keys(checklist_data):
+        if key in CHECKLIST_CATEGORY_MAP:
+            mapped = CHECKLIST_CATEGORY_MAP[key]
+            if mapped:
+                labels.add(mapped)
+        else:
+            keyword_texts.append(_normalize_comment_text(_checklist_item_label(key)))
     combined = ' '.join(keyword_texts)
     if combined:
         for keywords, label in categories:
@@ -1534,20 +1589,21 @@ def _qa_first_submission_outcome(assignment_ids, outcomes):
     """Classify a sample/test as 'returned', 'accepted_first' or 'pending'.
 
     A unit is returned if any of its assignments has a preliminary
-    return/not-accepted event, accepted-first if none were returned and at
-    least one preliminary approval exists, otherwise pending (no preliminary
-    review recorded yet).
+    return/not-accepted event.  It is accepted-first only when none were
+    returned and *every* assignment in the unit has a preliminary approval;
+    preliminary review can approve assignments individually, so a sample
+    with one approved and one unreviewed assignment is still pending.
     """
-    approved = False
+    if not assignment_ids:
+        return 'pending'
+    all_approved = True
     for aid in assignment_ids:
         o = outcomes.get(aid)
-        if not o:
-            continue
-        if o['returned'] > 0:
+        if o and o['returned'] > 0:
             return 'returned'
-        if o['approved'] > 0:
-            approved = True
-    return 'accepted_first' if approved else 'pending'
+        if not o or o['approved'] == 0:
+            all_approved = False
+    return 'accepted_first' if all_approved else 'pending'
 
 
 @main_bp.route('/kpi/report')
@@ -4125,10 +4181,11 @@ def _qa_analyst_breakdown(assignments, count_by):
     pending_review, assignment_ids, return_reasons.  When ``count_by`` is
     'sample' each unique sample per analyst is one unit; otherwise each test
     assignment is one unit.  Outcomes come from preliminary ReviewHistory:
-    any 'returned'/'not_accepted' event marks the unit returned, an
-    'approved' event with no returns marks it accepted on first submission,
-    and units with no preliminary review yet are reported as pending rather
-    than being counted as accepted.
+    any 'returned'/'not_accepted' event marks the unit returned, a unit is
+    accepted on first submission only when every one of its assignments has
+    an 'approved' event with no returns, and units with any assignment still
+    lacking a preliminary review are reported as pending rather than being
+    counted as accepted.
     """
     outcomes = _preliminary_review_outcomes_for_assignments([a.id for a in assignments])
 
