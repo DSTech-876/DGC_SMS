@@ -249,7 +249,7 @@
                     <td style="font-size:.85rem;">
                         {% if sample.status.name == 'CERTIFIED' and sample.certified_at %}
                             {# Show how long it took to certify #}
-                            {% set _cert_days = (sample.certified_at.date() - sample.date_received).days %}
+                            {% set _cert_days = cert_days[sample.id] %}
                             {% if _cert_days <= 14 %}
                             <span class="badge bg-success">
                                 <i class="bi bi-patch-check-fill me-1"></i>{{ _cert_days }} day{{ 's' if _cert_days != 1 else '' }}

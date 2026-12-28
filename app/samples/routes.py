@@ -295,10 +295,25 @@ def sample_list():
     # Working-day remaining TAT by row for list badges
     today = date.today()
     tat_remaining = {}
-    horizon_start = today - timedelta(days=365)
-    horizon_end = today + timedelta(days=365)
+    cert_days = {}
+    horizon_dates = [today - timedelta(days=365), today + timedelta(days=365)]
+    for s in pagination.items:
+        if s.date_received:
+            horizon_dates.append(s.date_received)
+        if s.expected_report_date:
+            horizon_dates.append(s.expected_report_date)
+        if s.status == SampleStatus.CERTIFIED and s.certified_at:
+            horizon_dates.append(s.certified_at.date())
+    horizon_start = min(horizon_dates)
+    horizon_end = max(horizon_dates)
     non_working = fetch_non_working_days(horizon_start, horizon_end)
     for s in pagination.items:
+        if s.status == SampleStatus.CERTIFIED and s.certified_at:
+            cert_days[s.id] = calculate_working_days(
+                s.date_received,
+                s.certified_at,
+                non_working,
+            )
         if not s.expected_report_date:
             tat_remaining[s.id] = None
             continue
@@ -338,6 +353,7 @@ def sample_list():
         sort_by=sort_by,
         sort_dir=sort_dir,
         tat_remaining=tat_remaining,
+        cert_days=cert_days,
         status_filter=status_filter,
         status_filters=status_filters,
         type_filter=type_filter,
@@ -680,6 +696,22 @@ def detail(sample_id):
     pending_backdate = BackDateRequest.query.filter_by(
         sample_id=sample.id, field_name='date_registered', status='pending',
     ).first()
+    today = date.today()
+    tat_remaining = None
+    if sample.expected_report_date:
+        horizon_start = min(today, sample.expected_report_date) - timedelta(days=365)
+        horizon_end = max(today, sample.expected_report_date) + timedelta(days=365)
+        non_working = fetch_non_working_days(horizon_start, horizon_end)
+        if sample.expected_report_date == today:
+            tat_remaining = 0
+        elif sample.expected_report_date > today:
+            tat_remaining = calculate_working_days(
+                today, sample.expected_report_date, non_working
+            )
+        else:
+            tat_remaining = -calculate_working_days(
+                sample.expected_report_date, today, non_working
+            )
     return render_template(
         'samples/detail.html',
         sample=sample,
@@ -690,7 +722,8 @@ def detail(sample_id):
         supporting_doc_form=supporting_doc_form,
         sample_images=sample_images,
         sample_image_form=sample_image_form,
-        today_date=date.today(),
+        today_date=today,
+        tat_remaining=tat_remaining,
         return_reason_choices=return_reason_choices(),
         document_versions=document_versions,
         review_histories=review_pagination.items,

@@ -331,7 +331,7 @@
                             <dd class="mb-3">
                                 {{ sample.expected_report_date.strftime('%d %b %Y') }}
                                 {% if sv not in ['Certified', 'Completed', 'Rejected'] %}
-                                    {% set days_left = (sample.expected_report_date - today_date).days if today_date else none %}
+                                    {% set days_left = tat_remaining %}
                                     {% if days_left is not none and days_left <= 0 %}
                                     <span class="badge bg-danger ms-1" style="font-size:.68rem;"><i class="bi bi-exclamation-circle me-1"></i>Due Today / Overdue</span>
                                     {% elif days_left is not none and days_left == 1 %}
