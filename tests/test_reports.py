@@ -5,9 +5,19 @@ from app import db
 from app.models import (
     Sample, SampleAssignment, User, Role, Branch, SampleStatus, KpiTarget,
     NonWorkingDay,
-    KPI_METRICS, AUTO_ACTUAL_KEYS,
+    KPI_METRICS, AUTO_ACTUAL_KEYS, calculate_working_days,
 )
 from tests.conftest import _create_user, _login
+
+
+def test_calculate_working_days_excludes_weekends_and_holidays(app):
+    with app.app_context():
+        start = date(2026, 12, 23)
+        end = date(2026, 12, 28)
+
+        assert calculate_working_days(
+            start, end, {date(2026, 12, 25)}
+        ) == 2
 
 
 def _setup_admin(app):
